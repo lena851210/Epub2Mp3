@@ -184,12 +184,26 @@ def normalize_chinese_numbers_for_tts(text: str) -> str:
     )
 
     quantity_units = (
-        "万亿元|亿元|万元|小时|分钟|公里|千米|厘米|毫米|公斤|千克|"
+        "万亿元|亿元|万元|小时|分钟|年|公里|千米|厘米|毫米|公斤|千克|"
         "道尔顿|人民币|美元|参数|词元|个人|小时|分钟|公里|千米|厘米|毫米|公斤|千克|"
         "本|章|节|部|卷|篇|回|页|次|岁|天|秒|米|克|吨|元|人|个|倍|字|词|块|名|场|组|台|件|份"
     )
 
-    # 数值范围共用同一个单位，例如“1 000~1 200倍”读“一千到一千二百倍”。
+    # 中文数量级加货币单位的范围，例如“10万~20万美元”。
+    normalized = re.sub(
+        r"(?<![A-Za-z0-9_.-])(\d+)(万|亿)\s*[~～]\s*(\d+)(万|亿)(美元|元|人民币)",
+        lambda m: (
+            _number_token_to_chinese(m.group(1), use_liang=True)
+            + m.group(2)
+            + "到"
+            + _number_token_to_chinese(m.group(3), use_liang=True)
+            + m.group(4)
+            + m.group(5)
+        ),
+        normalized,
+    )
+
+    # 数值范围共用同一个单位，例如“1 000~1 200倍”读“一千到一千两百倍”。
     normalized = re.sub(
         rf"(?<![A-Za-z0-9_.-])(\d+(?:\.\d+)?)\s*[~～]\s*(\d+(?:\.\d+)?)\s*({quantity_units})",
         lambda m: (
@@ -211,6 +225,26 @@ def normalize_chinese_numbers_for_tts(text: str) -> str:
     normalized = re.sub(
         rf"(?<![A-Za-z0-9_.-])(\d+(?:\.\d+)?)\s*({quantity_units})",
         lambda m: _number_token_to_chinese(m.group(1), use_liang=True) + m.group(2),
+        normalized,
+    )
+
+    # 比例号与分数在图书正文中语义明确；普通冒号仍保留，避免影响时间。
+    normalized = re.sub(
+        r"(?<![A-Za-z0-9_.-])(\d+)\s*∶\s*(\d+)(?![A-Za-z0-9_.-])",
+        lambda m: _number_token_to_chinese(m.group(1), use_liang=False)
+        + "比"
+        + _number_token_to_chinese(m.group(2), use_liang=False),
+        normalized,
+    )
+    normalized = re.sub(
+        r"(?<![A-Za-z0-9_.-])(\d{1,3})\s*/\s*(\d{1,3})(?![A-Za-z0-9_.-])",
+        lambda m: (
+            "百分之" + _number_token_to_chinese(m.group(1), use_liang=False)
+            if m.group(2) == "100"
+            else _number_token_to_chinese(m.group(2), use_liang=False)
+            + "分之"
+            + _number_token_to_chinese(m.group(1), use_liang=False)
+        ),
         normalized,
     )
 
@@ -359,6 +393,23 @@ def find_existing_outputs_for_txt(out_dir: str, txt_filename: str) -> List[str]:
 
     found.sort()
     return found
+
+
+def prepare_reading_text(text: str, voice: str, enabled: bool = True, rules=None, source='') -> str:
+    """完整正文先规范数字再纠音；在所有时长切分、TTS 分段前调用。"""
+    from pronunciation_check import correct_verified_pronunciations
+    from text_cleanup import remove_promotional_content
+    normalized = normalize_chinese_numbers_for_tts(remove_promotional_content(text))
+    if rules is not None:
+        from pronunciation_store import apply_rules, text_hash
+        if enabled and source:
+            for rule in rules:
+                position = rule.get('occurrence')
+                if rule['enabled'] and position and position['source'] == source:
+                    if position['raw_hash'] != text_hash(text) or position['prepared_hash'] != text_hash(normalized):
+                        raise ValueError(f'“{rule["term"]}”的仅此处位置已失效，请重新定位或停用旧词条。')
+        return apply_rules(normalized, rules, source, text_hash(normalized)) if enabled else normalized
+    return correct_verified_pronunciations(normalized, voice, enabled)
 
 
 # ====== 【函数1】文本预处理：更自然的断句/按标题拆分 ======

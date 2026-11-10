@@ -44,3 +44,16 @@ temp/
 config.json
 tts_runtime.log
 archive/local-config-snapshot.json
+
+# Personal pronunciation dictionary (may include private book excerpts)
+pronunciation_rules.json
+pronunciation_reviews.json
+pronunciation_memories.json
+pronunciation_audio_updates.json
+.correction-update-*
+.pronunciation-*
+
+pronunciation_rules.json.v1.bak
+pronunciation_rules.json.v2.bak
+pronunciation_rules.json.v3.bak
+pronunciation_rules.json.v*.bak

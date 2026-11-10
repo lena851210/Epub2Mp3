@@ -87,6 +87,14 @@ class AudioProcessorTests(unittest.TestCase):
             with self.subTest(source=repr(source)):
                 self.assertEqual(normalize_chinese_numbers_for_tts(source), "一千人")
 
+    def test_bookkeeping_ranges_ratios_and_fractions_are_read_naturally(self):
+        source = "学费为10万~20万美元，预计5~10年完成，打包效率是1∶50，价格约为1/100。"
+
+        self.assertEqual(
+            normalize_chinese_numbers_for_tts(source),
+            "学费为十万到二十万美元，预计五到十年完成，打包效率是一比五十，价格约为百分之一。",
+        )
+
     def test_ordinary_spaced_digits_are_not_joined(self):
         source = "编号依次为1 2 3，版本V2.1。"
 

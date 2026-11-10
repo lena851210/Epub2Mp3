@@ -6,18 +6,22 @@
 import os
 import time
 import threading
+import tempfile
+from pathlib import Path
 from datetime import datetime
 from typing import List, Tuple, Optional
 from tkinter import messagebox
 
 from audio_processor import (
     _process_audio_chunk,
+    prepare_reading_text,
     build_output_path,
     find_existing_outputs_for_txt,
     get_original_chapter_number,
 )
+from pronunciation_store import resolve_rules, validate_synthesis_rules
 from epub_processor import find_saved_epub_cover, find_saved_epub_metadata
-from models import TTSRequestStopped, TTSResult
+from models import TTSRequestStopped, TTSResult, VOICE_MAPPING
 
 
 def classify_task_status(status_text: str) -> Optional[str]:
@@ -73,6 +77,29 @@ def summarize_task(task_files, task_statuses, task_progress):
 
 class GenerationMixin:
     """音频生成相关方法"""
+
+    def prepare_task_reading_text(self, text, source=''):
+        if text is None:
+            return None
+        options = getattr(self, "task_reading_options", None)
+        if options is None:
+            voice = self.voice_var.get()
+            options = (VOICE_MAPPING.get(voice, voice), True)
+        return prepare_reading_text(text, *options, source=source)
+
+    def record_generated_reading(self, directory, out_dir, filename, text):
+        dictionary = getattr(self, 'pronunciation_store', None)
+        if dictionary is None:
+            return
+        from correction_updates import CorrectionUpdateStore
+        try:
+            CorrectionUpdateStore(dictionary.path.with_name('pronunciation_audio_updates.json')).generated(
+                directory, out_dir, filename, text)
+        except (OSError, ValueError) as error:
+            # 音频已成功发布；清单写入失败不能把成功音频误报为生成失败。
+            if not hasattr(self, 'audio_update_warnings'):
+                self.audio_update_warnings = []
+            self.audio_update_warnings.append(f'{filename}：{error}')
 
     @staticmethod
     def format_elapsed_time(seconds: float) -> str:
@@ -220,7 +247,7 @@ class GenerationMixin:
         directory = self.txt_dir.get()
         if not directory or not os.path.isdir(directory):
             return []
-        return [iid for iid in self.files_tree.get_children() if self.selection_states.get(iid, False)]
+        return [iid for iid, selected in self.selection_states.items() if selected]
 
     def set_file_progress(self, iid: str, percent: float):
         """设置文件进度"""
@@ -298,11 +325,14 @@ class GenerationMixin:
         parent = os.path.dirname(output_file) or "."
         os.makedirs(parent, exist_ok=True)
         timeout_seconds = self.calculate_segment_timeout(text)
+        settings = getattr(self, 'task_tts_settings', None)
 
         for n in range(1, max_retries + 1):
             if self.stop_flag or self.tts_cancel_event.is_set():
                 self._remove_incomplete_segment(output_file)
                 return TTSResult.STOPPED
+            if settings is None:
+                settings = (self.speed_var.get(), self.pitch_var.get(), self.volume_var.get())
 
             if n > 1 and iid_for_error:
                 self.set_file_status(
@@ -317,10 +347,10 @@ class GenerationMixin:
 
                 self.edge.text_to_speech(
                     text=text,
-                    voice=self.voice_var.get(),
-                    speed=self.speed_var.get(),
-                    pitch=self.pitch_var.get(),
-                    volume=self.volume_var.get(),
+                    voice=getattr(self, "task_reading_options", (self.voice_var.get(),))[0],
+                    speed=settings[0],
+                    pitch=settings[1],
+                    volume=settings[2],
                     output_file=output_file,
                     total_timeout=timeout_seconds,
                     cancel_event=self.tts_cancel_event,
@@ -371,7 +401,7 @@ class GenerationMixin:
             self.set_error(iid_for_error, last_exc)
         return TTSResult.FAILED
 
-    def start_generation(self):
+    def start_generation(self, rebuild_plan=None):
         """开始转换任务"""
         if self.is_generating:
             self.set_status("转换任务正在进行中，请勿重复启动。")
@@ -388,7 +418,11 @@ class GenerationMixin:
             )
             return
 
-        files = self.get_selected_files()
+        if rebuild_plan is not None and (Path(self.txt_dir.get()).resolve() != rebuild_plan.directory or
+                                         Path(self.get_audio_output_dir()).resolve() != rebuild_plan.out_dir):
+            self.set_status('当前书籍或输出目录已变化，请重新打开纠音词库。')
+            return False
+        files = [entry.filename for entry in rebuild_plan.entries] if rebuild_plan is not None else self.get_selected_files()
         if not files:
             self.set_status("请先在文件列表中勾选至少一个TXT文件。")
             messagebox.showwarning(
@@ -397,12 +431,30 @@ class GenerationMixin:
             )
             return
 
+        voice = rebuild_plan.settings[0] if rebuild_plan is not None else self.voice_var.get()
+        if rebuild_plan is None and hasattr(self, 'pronunciation_preflight') and not self.pronunciation_preflight.before_generation():
+            return False
+        voice_code = VOICE_MAPPING.get(voice, voice)
+        try:
+            if rebuild_plan is not None:
+                rules = rebuild_plan.rules
+            else:
+                rules = resolve_rules(self.pronunciation_store.load(), voice_code, self.txt_dir.get())
+            validate_synthesis_rules(rules)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("无法读取纠音词库", str(error))
+            return
         self.stop_flag = False
         self.tts_cancel_event.clear()
         self.is_generating = True
+        self.audio_update_warnings = []
+        self.task_rebuild_plan = rebuild_plan
+        self.task_tts_settings = rebuild_plan.settings[1:] if rebuild_plan is not None else (self.speed_var.get(), self.pitch_var.get(), self.volume_var.get())
+        self.task_reading_options = (voice_code, True, rules)
         self.task_files = list(files)
         self.task_statuses = {}
         self.task_progress = {file_name: 0.0 for file_name in files}
+        self.show_chapter_task(files, focus=rebuild_plan is not None)
         self.reset_overall_progress()
         self.start_elapsed_timer()
 
@@ -410,12 +462,13 @@ class GenerationMixin:
             self.set_status("未检测到 ffmpeg，若分段>1将无法合并；请先安装 ffmpeg。")
 
         self.update_action_buttons_state()
-        self.set_status("开始转换任务...")
+        self.set_status('开始重做纠音章节，新音频成功后才替换旧文件…' if rebuild_plan is not None else "开始转换任务...")
         self.generation_thread = threading.Thread(
             target=self._run_generation_task,
             daemon=True
         )
         self.generation_thread.start()
+        return True
 
     def stop_generation(self):
         """停止转换任务"""
@@ -445,7 +498,10 @@ class GenerationMixin:
                 self.stop_elapsed_timer()
                 self.is_generating = False
                 self.generation_thread = None
+                self.finish_chapter_view()
                 self.update_action_buttons_state()
+                if hasattr(self, 'refresh_home_audio_updates'):
+                    self.refresh_home_audio_updates(force=True)
                 if getattr(self, "exit_after_stop", False):
                     self._close_app()
 
@@ -504,6 +560,16 @@ class GenerationMixin:
             body += f"\n未完成：{summary['pending']} 个"
         body += f"\n总耗时：{self.format_elapsed_time(self.get_elapsed_seconds())}"
         body += f"\n\n音频目录：\n{out_dir}"
+        plan = getattr(self, 'task_rebuild_plan', None)
+        if plan is not None:
+            title = '章节重做已停止' if stopped else '章节重做结果'
+            if any(entry.old_fingerprint is not None
+                   and classify_task_status(self.task_statuses.get(entry.filename, '')) == 'success'
+                   for entry in plan.entries):
+                body += f'\n\n旧音频与纠音记录：\n{plan.backup_dir}'
+            body += '\n\n成功章节已使用原文件名更新；失败或停止的章节保留原音频。'
+        if getattr(self, 'audio_update_warnings', None):
+            body += '\n\n音频已生成，但更新清单未能保存：\n' + '\n'.join(self.audio_update_warnings)
 
         messagebox.showinfo(title, body)
 
@@ -529,7 +595,10 @@ class GenerationMixin:
             self.root.after(0, lambda: messagebox.showwarning("提示", "请在文件列表中勾选至少一个TXT文件。"))
             return
 
-        if not self.merge_var.get():
+        rebuild_plan = getattr(self, 'task_rebuild_plan', None)
+        if rebuild_plan is not None:
+            self.generate_rebuilt_files(rebuild_plan)
+        elif not self.merge_var.get():
             self.generate_plain_files(files, txt_dir, out_dir)
         else:
             self.generate_smart_by_target(files, txt_dir, out_dir)
@@ -547,6 +616,57 @@ class GenerationMixin:
         self.root.after(0, self.stop_elapsed_timer)
         if not getattr(self, "exit_after_stop", False):
             self.root.after(0, lambda path=out_dir: self.show_task_result(path))
+
+    def generate_rebuilt_files(self, plan):
+        """只重做明确选择的单章，在临时目录生成成功后安全发布。"""
+        from chapter_rebuild import read_planned_chapter, publish_rebuilt_chapter
+        for entry in plan.entries:
+            if self.stop_flag:
+                break
+            filename = entry.filename
+            try:
+                text = self.prepare_task_reading_text(read_planned_chapter(plan, entry), source=filename)
+                if not text or not text.strip():
+                    raise ValueError('清理后没有可朗读正文，原音频已保留')
+                completed = []
+                def stage_status(name, status, **kwargs):
+                    if classify_task_status(status) == 'success':
+                        completed.append(status)
+                        self.set_file_status(name, '新音频已生成，正在备份并替换…', spinning=True)
+                    else:
+                        self.set_file_status(name, status, **kwargs)
+                with tempfile.TemporaryDirectory(prefix='.reading-update-', dir=plan.out_dir) as staging:
+                    result = _process_audio_chunk(
+                        text=text, out_dir=staging, part_num=1, file_list=[filename],
+                        edge_tts_wrapper=self.edge, voice_var=self.voice_var, speed_var=self.speed_var,
+                        pitch_var=self.pitch_var, volume_var=self.volume_var,
+                        set_file_status=stage_status,
+                        set_file_progress=lambda name, progress: self.set_file_progress(name, min(progress, 99)),
+                        set_error=self.set_error, get_mp3_duration_str=self.get_mp3_duration_str,
+                        seconds_to_str=self.seconds_to_str, stop_flag_check=lambda: self.stop_flag,
+                        tts_with_retry=self.tts_with_retry, cover_path=self.current_cover_path,
+                        book_metadata=self.current_book_metadata, split_total=1,
+                        track_number=get_original_chapter_number(filename))
+                    if result == TTSResult.STOPPED or self.stop_flag:
+                        self.set_file_status(filename, '已中断：原音频已保留', spinning=False)
+                        break
+                    if result != TTSResult.SUCCESS:
+                        self.set_file_status(filename, '失败：重做未完成，原音频已保留', spinning=False)
+                        continue
+                    staged = build_output_path(staging, [filename], 1)
+                    if not self.get_mp3_duration_str(staged):
+                        raise ValueError('新音频无法读取时长，原音频已保留')
+                    backup = publish_rebuilt_chapter(plan, entry, staged, stop_check=lambda: self.stop_flag)
+                    self.record_generated_reading(plan.directory, plan.out_dir, filename, text)
+                    details = '旧音频已备份并替换' if backup else '已生成新音频'
+                    self.set_file_status(filename, (completed[-1] if completed else '已完成') + f'；{details}', spinning=False)
+                    self.set_file_progress(filename, 100)
+            except Exception as error:
+                if self.stop_flag:
+                    self.set_file_status(filename, '已中断：原音频已保留', spinning=False)
+                    break
+                self.set_error(filename, error)
+                self.set_file_status(filename, f'失败：{error}', spinning=False)
 
     def generate_plain_files(self, files: List[str], txt_dir: str, out_dir: str):
         """普通模式：每个 TXT 直接输出一个 MP3，不做按目标时长拆分/合并"""
@@ -569,7 +689,12 @@ class GenerationMixin:
                 continue
 
             ipath = os.path.join(txt_dir, f)
-            text = self.read_text_file(ipath)
+            try:
+                text = self.prepare_task_reading_text(self.read_text_file(ipath), source=f)
+            except ValueError as error:
+                self.set_error(f, error)
+                self.set_file_status(f, f'失败：{error}', spinning=False)
+                continue
             if text is None:
                 self.set_file_status(f, "失败：无法读取文件", spinning=False)
                 self.set_error(f, f"无法读取文件: {ipath}")
@@ -581,7 +706,7 @@ class GenerationMixin:
                 self.set_file_progress(f, 100.0)
                 continue
 
-            _process_audio_chunk(
+            result = _process_audio_chunk(
                 text=text,
                 out_dir=out_dir,
                 part_num=1,
@@ -603,6 +728,8 @@ class GenerationMixin:
                 split_total=1,
                 track_number=original_chapter_number,
             )
+            if result == TTSResult.SUCCESS:
+                self.record_generated_reading(txt_dir, out_dir, f, text)
 
     def generate_smart_by_target(self, files: List[str], txt_dir: str, out_dir: str):
         """智能模式：按目标时长进行拆分/合并"""
@@ -636,7 +763,7 @@ class GenerationMixin:
                 continue
 
             ipath = os.path.join(txt_dir, f)
-            text = self.read_text_file(ipath)
+            text = self.prepare_task_reading_text(self.read_text_file(ipath), source=f)
             if text is None:
                 self.set_file_status(f, "失败：无法读取文件", spinning=False)
                 self.set_error(f, f"无法读取文件: {ipath}")
@@ -730,7 +857,7 @@ class GenerationMixin:
                 break
 
             ipath = os.path.join(txt_dir, f)
-            text = self.read_text_file(ipath)
+            text = self.prepare_task_reading_text(self.read_text_file(ipath), source=f)
             if text is None:
                 self.set_file_status(f, "失败：无法读取文件", spinning=False)
                 self.set_error(f, f"无法读取文件: {ipath}")

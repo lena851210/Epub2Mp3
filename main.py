@@ -13,6 +13,7 @@ import shutil
 import time
 import threading
 from typing import Optional
+from pathlib import Path
 
 from pydub import AudioSegment
 
@@ -28,9 +29,14 @@ from models import (
     DEFAULT_VOLUME,
     DEFAULT_WORDS_PER_MINUTE,
 )
+from pronunciation_store import PronunciationStore, resolve_rules, book_key
+from correction_updates import CorrectionUpdateStore
+from audio_processor import prepare_reading_text
 from epub_processor import convert_epub_to_txt
 from generation_manager import GenerationMixin
-from file_manager import FileManagerMixin, display_task_progress, display_task_status
+from file_manager import (
+    CHAPTER_COLUMNS, FileManagerMixin, chapter_status_group, display_task_progress, display_task_status,
+)
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -54,11 +60,13 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
 
     def __init__(self):
         self.config_mgr = ConfigManager(self._get_config_path())
+        self.pronunciation_store = PronunciationStore(os.path.join(os.path.dirname(self._get_config_path()), "pronunciation_rules.json"))
+        self.audio_update_store = CorrectionUpdateStore(self.pronunciation_store.path.with_name('pronunciation_audio_updates.json'))
         self.edge = EdgeTTSWrapper()
         self.duration_estimator = DurationEstimator(BASE_WORDS_PER_MINUTE)
 
         self.root, self.drag_and_drop_available = self._create_root_window()
-        self.root.title("EPUB to MP3 - V2.1")
+        self.root.title("EPUB to MP3 - V2.2（开发版）")
         self.root.geometry("960x680")
         self.root.minsize(720, 560)
         self.stop_flag = False
@@ -193,9 +201,15 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         mid_actions = ttk.Frame(topbar)
         mid_actions.grid(row=0, column=1, sticky="w")
 
-        ttk.Button(mid_actions, text="【全选】", command=self.select_all_files, style="Toolbutton", width=8).pack(side="left", padx=(0, 6))
-        ttk.Button(mid_actions, text="【全不选】", command=self.unselect_all_files, style="Toolbutton", width=8).pack(side="left", padx=(0, 6))
-        ttk.Button(mid_actions, text="【反选】", command=self.invert_selection, style="Toolbutton", width=8).pack(side="left", padx=(0, 10))
+        self.chapter_selection_buttons = []
+        for label, command, padding in (
+            ("【全选】", self.select_all_files, 6),
+            ("【全不选】", self.unselect_all_files, 6),
+            ("【反选】", self.invert_selection, 10),
+        ):
+            button = ttk.Button(mid_actions, text=label, command=command, style="Toolbutton", width=8)
+            button.pack(side="left", padx=(0, padding))
+            self.chapter_selection_buttons.append(button)
 
         self.files_info_var = tk.StringVar(value="当前目录未加载")
         ttk.Label(mid_actions, textvariable=self.files_info_var, foreground="#666").pack(side="left")
@@ -212,8 +226,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         )
         self.import_epub_btn.pack(side="right")
 
-        columns = ("name", "est", "size", "chars", "status", "progress")
-        self.files_tree = ttk.Treeview(files_lf, columns=columns, show="tree headings")
+        self.files_tree = ttk.Treeview(files_lf, columns=tuple(CHAPTER_COLUMNS), show="tree headings")
         self.checkbox_unchecked_image = tk.PhotoImage(
             master=self.root,
             file=os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "checkbox_unchecked.png"),
@@ -223,12 +236,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
             file=os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "checkbox_checked.png"),
         )
         self.files_tree.heading("#0", text="选择", anchor="center")
-        self.files_tree.heading("name", text="章节")
-        self.files_tree.heading("est", text="预估时长")
-        self.files_tree.heading("size", text="大小(KB)")
-        self.files_tree.heading("chars", text="字数")
-        self.files_tree.heading("status", text="状态")
-        self.files_tree.heading("progress", text="进度")
+        self.setup_chapter_view()
 
         self.files_tree.column("#0", width=52, minwidth=44, anchor="center", stretch=False)
         self.files_tree.column("name", width=330, minwidth=250, anchor="w", stretch=True)
@@ -313,6 +321,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         sliders.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(4, 0))
         for i in range(3):
             sliders.columnconfigure(i, weight=1)
+        sliders.columnconfigure(0, weight=2)
 
         def make_slider(
             parent,
@@ -382,17 +391,23 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
             speed_text,
             DEFAULT_SPEED,
         )
-        speed_frame.grid(row=0, column=0, sticky="ew", padx=(0, 24))
+        speed_frame.grid(row=0, column=0, sticky="ew", padx=(0, 16))
 
         self.pitch_var = tk.DoubleVar(value=self.config_mgr.get("edge", {}).get("pitch", DEFAULT_PITCH))
         make_slider(sliders, "音调", self.pitch_var, -50, 50, pitch_text, DEFAULT_PITCH).grid(
-            row=0, column=1, sticky="ew", padx=(0, 24)
+            row=0, column=1, sticky="ew", padx=(0, 16)
         )
 
         self.volume_var = tk.DoubleVar(value=self.config_mgr.get("edge", {}).get("volume", DEFAULT_VOLUME))
         make_slider(sliders, "音量", self.volume_var, -100, 100, volume_text, DEFAULT_VOLUME).grid(
-            row=0, column=2, sticky="ew"
+            row=0, column=2, sticky="ew", padx=(0, 16)
         )
+        self.pronunciation_btn = ttk.Button(
+            sliders, text="读音纠正…", command=self.open_pronunciation_manager, style="App.TButton",
+        )
+        self.pronunciation_btn.grid(row=0, column=3, sticky="e")
+        from pronunciation_preflight import PronunciationPreflight
+        self.pronunciation_preflight = PronunciationPreflight(self)
 
         def update_wpm(*args):
             estimated_wpm = max(1, int(BASE_WORDS_PER_MINUTE * self.speed_var.get()))
@@ -590,7 +605,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
     def update_all_estimates(self):
         """更新所有文件的预估时长"""
         try:
-            for iid in self.files_tree.get_children():
+            for iid in self.selection_states:
                 chars = self.file_chars.get(iid, None)
                 if chars is None:
                     try:
@@ -599,6 +614,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
                     except Exception:
                         continue
                 self.files_tree.set(iid, "est", self.estimate_duration_str(chars))
+            self.queue_chapter_view_refresh("est")
         except Exception:
             pass
 
@@ -695,6 +711,10 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
 
         if not initial:
             self.update_idletasks()
+            if self.merge_var.get() and not getattr(self, '_organized_audio_notice_shown', False):
+                from chapter_rebuild import ORGANIZED_AUDIO_NOTICE
+                messagebox.showinfo('纠音更新范围', ORGANIZED_AUDIO_NOTICE, parent=self.root)
+                self._organized_audio_notice_shown = True
 
     def update_idletasks(self):
         try:
@@ -728,21 +748,26 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         def _apply():
             display_status = display_task_status(status_text)
             step_progress = display_task_progress(status_text)
-            if spinning:
-                self.spinner_active[iid] = {"base": display_status, "idx": 0}
-                if self.spinner_job is None:
-                    self.spinner_job = self.root.after(120, self._spinner_tick)
-            else:
-                if iid in self.spinner_active:
-                    del self.spinner_active[iid]
-                self.files_tree.set(iid, "status", display_status)
+            if self.files_tree.exists(iid):
+                previous_status = self.files_tree.set(iid, "status")
+                if spinning:
+                    self.spinner_active[iid] = {"base": display_status, "idx": 0}
+                    if self.spinner_job is None:
+                        self.spinner_job = self.root.after(120, self._spinner_tick)
+                else:
+                    self.spinner_active.pop(iid, None)
+                label = "已生成" if display_status == "✅ 已完成" else display_status
+                if chapter_status_group(label) != chapter_status_group(previous_status):
+                    self.queue_chapter_view_refresh("status")
+                self.files_tree.set(iid, "status", label)
 
-            if step_progress:
-                self.files_tree.set(iid, "progress", step_progress)
-            elif display_status in {"✅ 已完成", "↪ 已跳过"}:
-                self.files_tree.set(iid, "progress", "100%")
-            elif display_status in {"等待处理", "❌ 生成失败", "■ 已停止"}:
-                self.files_tree.set(iid, "progress", "—")
+                if display_status in {"✅ 已完成", "↪ 已跳过"}:
+                    step_progress = "100%"
+                elif display_status in {"等待处理", "❌ 生成失败", "■ 已停止"}:
+                    step_progress = "—"
+                if step_progress and self.files_tree.set(iid, "progress") != step_progress:
+                    self.files_tree.set(iid, "progress", step_progress)
+                    self.queue_chapter_view_refresh("progress")
 
             if iid in getattr(self, "task_files", []):
                 self.task_statuses[iid] = status_text
@@ -780,6 +805,68 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         else:
             messagebox.showerror("失败原因", msg)
 
+    def open_pronunciation_manager(self):
+        if self.is_generating:
+            messagebox.showinfo("正在转换", "请等本轮转换完成后管理词库。")
+            return
+        existing = getattr(self, "pronunciation_dialog", None)
+        if existing is not None and existing.window.winfo_exists():
+            if book_key(existing.directory) == book_key(self.txt_dir.get()):
+                preflight = getattr(self, 'pronunciation_preflight', None)
+                if preflight is not None:
+                    preflight.update_editor(existing)
+                existing.window.lift()
+                return existing
+            existing.close()
+            if existing.window.winfo_exists():
+                return  # 保留尚在试听或用户选择继续编辑的旧书内容。
+        try:
+            from pronunciation_dialog import PronunciationDialog
+            self.pronunciation_dialog = PronunciationDialog(self, self.pronunciation_store)
+            return self.pronunciation_dialog
+        except (OSError, ValueError) as error:
+            messagebox.showerror("无法打开朗读纠音", str(error))
+
+    def review_pending_audio(self, source=None, editor=None):
+        """首页和纠音窗口共用同一份章节更新清单。"""
+        if self.is_generating or self.is_importing_epub:
+            return
+        directory, out_dir = self.txt_dir.get().strip(), self.get_audio_output_dir()
+        if not directory or not out_dir:
+            return
+        if editor is None:
+            existing = getattr(self, 'pronunciation_dialog', None)
+            if (existing is not None and existing.window.winfo_exists()
+                    and book_key(existing.directory) == book_key(directory)):
+                existing.open_pending_audio(source=source)
+                return
+
+        from chapter_rebuild import build_rebuild_plan, RebuildChaptersDialog
+        from pronunciation_workflow import pending_audio_targets
+        status = editor.status.set if editor is not None else self.set_status
+        parent = editor.window if editor is not None else self.root
+        try:
+            rules = resolve_rules(self.pronunciation_store.load(), '', directory)
+            pending = self.audio_update_store.refresh_targets(directory, out_dir, rules)
+            self.refresh_home_audio_updates()
+            if editor is not None:
+                editor.pending_chapters = pending
+                editor.update_audio_summary()
+            if not pending:
+                status('当前没有待更新的纠音变动。')
+                return
+            settings = (self.voice_var.get(), self.speed_var.get(), self.pitch_var.get(), self.volume_var.get())
+            plan = build_rebuild_plan(directory, out_dir, pending_audio_targets(pending), rules, settings, from_changes=True)
+            dialog = RebuildChaptersDialog(parent, plan, self, focus_source=source)
+            if dialog.location_result:
+                target_editor = editor if editor is not None else self.open_pronunciation_manager()
+                if target_editor is not None:
+                    target_editor.locate_audio_change(dialog.location_result)
+            elif dialog.result and self.start_generation(rebuild_plan=dialog.result) and editor is not None:
+                editor.close()
+        except (OSError, ValueError) as error:
+            status('无法准备音频更新：' + str(error))
+
     def preview_audio(self):
         """试听音频"""
         if self.is_previewing:
@@ -792,6 +879,12 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         volume = self.volume_var.get()
         text = f"你好，我是你的有声书助手，现在是{voice_name}为您朗读。"
 
+        try:
+            rules = resolve_rules(self.pronunciation_store.load(), VOICE_MAPPING.get(voice_name, voice_name), self.txt_dir.get())
+        except (OSError, ValueError) as error:
+            messagebox.showerror("无法读取纠音词库", str(error))
+            return
+        text = prepare_reading_text(text, VOICE_MAPPING.get(voice_name, voice_name), True, rules)
         self.is_previewing = True
         self.preview_btn.configure(state="disabled")
         self.set_status("正在生成试听音频...")
@@ -1059,6 +1152,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         """保存配置并关闭窗口；只在后台任务已退出后调用。"""
         self.stop_flag = True
         self.tts_cancel_event.set()
+        self.pronunciation_preflight.clear()
 
         if self.elapsed_timer_job is not None:
             try:

@@ -56,6 +56,14 @@ class StoppedGeneration(GenerationMixin):
 
 
 class GenerationManagerTests(unittest.TestCase):
+    def test_reading_options_snapshot_and_unreadable_file(self):
+        generator = TestGeneration()
+        generator.task_reading_options = ('zh-CN-YunjianNeural', True)
+        self.assertEqual(generator.prepare_task_reading_text('屏住呼吸。'), '丙住呼吸。')
+        self.assertIsNone(generator.prepare_task_reading_text(None))
+        generator.task_reading_options = ('zh-CN-YunjianNeural', False)
+        self.assertEqual(generator.prepare_task_reading_text('屏住呼吸。'), '屏住呼吸。')
+
     def test_elapsed_time_uses_fixed_hour_minute_second_format(self):
         self.assertEqual(GenerationMixin.format_elapsed_time(0), "00:00:00")
         self.assertEqual(GenerationMixin.format_elapsed_time(3661.9), "01:01:01")
