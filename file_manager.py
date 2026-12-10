@@ -381,6 +381,9 @@ class FileManagerMixin:
                 self.stop_btn.configure(
                     state=("normal" if is_generating else "disabled")
                 )
+            if hasattr(self, 'resume_cache_btn'):
+                self.resume_cache_btn.configure(
+                    state='normal' if has_txt_dir and not is_generating and not is_importing_epub else 'disabled')
 
             if hasattr(self, "import_epub_btn"):
                 self._set_primary_button_state(
@@ -400,6 +403,8 @@ class FileManagerMixin:
         previous_selection = dict(self.selection_states) if preserve_selection else {}
         task_rows = {}
         if directory != getattr(self, "_loaded_audio_directory", None):
+            if not self.is_generating and hasattr(self, '_apply_latest_book_voice'):
+                self._apply_latest_book_voice(prompt=False)
             self._chapter_task_files.clear()
             self.set_chapter_filter("全部状态")
         elif self.is_generating:
@@ -646,7 +651,7 @@ class FileManagerMixin:
             self.queue_chapter_view_refresh("status", "progress")
 
     def _on_tree_click(self, event):
-        """选择列切换勾选，待更新的状态列打开更新清单。"""
+        """选择列切换勾选，状态列可查看失败原因或更新清单。"""
         row = self.files_tree.identify_row(event.y)
         col = self.files_tree.identify_column(event.x)
         region = self.files_tree.identify_region(event.x, event.y)
@@ -657,6 +662,12 @@ class FileManagerMixin:
         if is_selection_column_hit(region, col):
             self._toggle_selection(row)
             return "break"
+
+        if region == 'cell' and col == '#5' and row in getattr(self, 'error_detail', {}):
+            if display_task_status(getattr(self, 'task_statuses', {}).get(row)) == '❌ 生成失败':
+                self.files_tree.selection_set(row)
+                self.show_error_detail(row)
+                return 'break'
 
         if region == 'cell' and col == '#5' and row in getattr(self, '_home_update_rows', ()):
             if not self.is_generating and not self.is_importing_epub:

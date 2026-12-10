@@ -623,10 +623,17 @@ class PronunciationDialog:
             '点击“保留原音”立即记住。使用纠音时，可选已有读法或手填同音汉字（屏住 → 丙住），停笔后自动保存。范围默认仅此处。\n\n'
             '“纠音记录”保存两种读法及范围，重开后继续沿用。蓝色音频按钮表示当前章已列出的核对项全部确认或遵循记录，普通按钮仍可生成。\n'
             '原文和纠音试听使用主界面的语音设置。试听稿可以删去前后文，并恢复原句；原始 TXT 不变。\n\n'
-            '建议无需逐项清零，也不代表已经发现误读。试听、生成和更新需要联网，会把朗读内容发送到 Microsoft Edge TTS。', parent=self.window)
+            '建议无需逐项清零，也不代表已经发现误读。Edge 需要联网；选择 Qwen 时在本机离线生成。', parent=self.window)
 
     def signature(self):
-        return tuple(self.fields[key].get().strip() for key in ('term', 'replacement', 'sample')) + (self.voice.get(), self.scope.get())
+        settings = ()
+        get_qwen_options = getattr(getattr(self, 'app', None), 'current_qwen_options', None)
+        if get_qwen_options is not None:
+            try:
+                settings = (get_qwen_options(),)
+            except ValueError:
+                settings = (None,)
+        return tuple(self.fields[key].get().strip() for key in ('term', 'replacement', 'sample')) + (self.voice.get(), self.scope.get()) + settings
 
     def form_state(self):
         # 翻阅原句是查看上下文，不是修改规则；手动添加模式仍保存例句修改。
@@ -916,7 +923,8 @@ class PronunciationDialog:
             if not targets:
                 return
             settings = (self.app.voice_var.get(), self.app.speed_var.get(), self.app.pitch_var.get(), self.app.volume_var.get())
-            plan = build_rebuild_plan(self.directory, self.output_directory, targets, rules, settings, from_changes=True)
+            plan = build_rebuild_plan(self.directory, self.output_directory, targets, rules, settings, from_changes=True,
+                                      qwen_options=self.app.current_qwen_options())
             dialog = RebuildChaptersDialog(self.window, plan, self.app)
             if getattr(dialog, 'location_result', None):
                 self.locate_audio_change(dialog.location_result)
@@ -1363,14 +1371,17 @@ class PronunciationDialog:
                 raise ValueError('原文已变化，请重新查找这一处。')
         return rule
 
-    def compose_sentence(self):
+    def preview_rules(self):
         rules = list(self.rules)
         if self.fields['term'].get().strip() and self.fields['replacement'].get().strip():
             draft = self.draft_rule()
             if hasattr(self, 'version'):
                 draft['enabled'] = True  # 两版试听独立于最终选择，可比较尚未采用的读法。
             rules = [rule for rule in rules if rule['id'] != self.current_id and rule_key(rule) != rule_key(draft)] + [draft]
-        rules = resolve_rules(rules, '', self.directory)
+        return resolve_rules(rules, '', self.directory)
+
+    def compose_sentence(self):
+        rules = self.preview_rules()
         item = self.preview_finding() if self.current_items else None
         return sentence_preview(self.fields['sample'].get(), rules, self.directory, item)
 
@@ -1426,7 +1437,8 @@ class PronunciationDialog:
             rules = resolve_rules(self.store.load(), '', self.directory)
             locations = find_rule_locations(self.directory, rules, self._library_rule_id)
             settings = (self.app.voice_var.get(), self.app.speed_var.get(), self.app.pitch_var.get(), self.app.volume_var.get())
-            plan = build_rebuild_plan(self.directory, self.app.get_audio_output_dir(), locations, rules, settings)
+            plan = build_rebuild_plan(self.directory, self.app.get_audio_output_dir(), locations, rules, settings,
+                                      qwen_options=self.app.current_qwen_options())
             dialog = RebuildChaptersDialog(self.window, plan, self.app)
             if dialog.location_result:
                 self.locate_audio_change(dialog.location_result)
@@ -1454,15 +1466,15 @@ class PronunciationDialog:
             return
         signature = self.signature() if candidate else self.signature()[2:]
         try:
-            if candidate:
-                original, corrected, effects = self.compose_sentence()
-                text = corrected
-            else:
-                item = self.preview_finding() if self.current_items else None
-                text, _, effects = sentence_preview(sample, [], self.directory, item)
+            qwen_options = self.app.current_qwen_options() if hasattr(self.app, 'current_qwen_options') else None
+            item = self.preview_finding() if self.current_items else None
+            rules = self.preview_rules() if candidate else []
+            audition_text = self.fields['sample'].get()
+            original, corrected, effects = sentence_preview(audition_text, rules, self.directory, item)
             if candidate and not effects:
                 self.status.set('本句暂无可试听的纠音，请先填写替代文字或添加词条。')
                 return
+            text = corrected if candidate else original
         except (OSError, UnicodeError, ValueError) as error:
             self.status.set('无法试听：' + str(error))
             return
@@ -1480,7 +1492,11 @@ class PronunciationDialog:
             try:
                 with tempfile.TemporaryDirectory(prefix='reading-preview-') as folder:
                     path = Path(folder) / 'preview.mp3'
-                    self.app.edge.text_to_speech(text, *settings, str(path), total_timeout=35, cancel_event=self._cancel)
+                    if qwen_options is not None:
+                        self.app.synthesize_selected(text, *settings, str(path), total_timeout=35,
+                                                     cancel_event=self._cancel, qwen_options=qwen_options)
+                    else:
+                        self.app.edge.text_to_speech(text, *settings, str(path), total_timeout=35, cancel_event=self._cancel)
                     if self._cancel.is_set():
                         raise TTSRequestStopped('试听已停止')
                     if platform.system() != 'Darwin':

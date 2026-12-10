@@ -57,6 +57,8 @@ class RebuildPlan:
     from_changes: bool = False
     details: dict = field(default_factory=dict)
     blocked: tuple = ()
+    qwen_options: tuple | None = None
+    replace_original: bool = False
 
     def select(self, filenames):
         wanted = set(filenames)
@@ -88,7 +90,8 @@ def read_chapter_source(source):
         raise ValueError('无法读取原文 TXT') from error
 
 
-def build_rebuild_plan(directory, out_dir, locations, rules, settings, from_changes=False):
+def build_rebuild_plan(directory, out_dir, locations, rules, settings, from_changes=False, *,
+                       qwen_options=None, replace_original=False):
     validate_synthesis_rules(rules)
     directory, out_dir = Path(directory).resolve(), Path(out_dir).resolve()
     counts, details, blocked = {}, {}, {}
@@ -123,7 +126,8 @@ def build_rebuild_plan(directory, out_dir, locations, rules, settings, from_chan
     if not entries and not blocked:
         raise ValueError('当前词条在本书没有启用的匹配位置')
     return RebuildPlan(directory, out_dir, tuple(entries), deepcopy(rules), tuple(settings),
-                       out_dir / '纠音备份', from_changes, deepcopy(details), tuple(sorted(blocked.items())))
+                       out_dir / '纠音备份', from_changes, deepcopy(details), tuple(sorted(blocked.items())),
+                       qwen_options=qwen_options, replace_original=replace_original)
 
 
 def read_planned_chapter(plan, entry):
@@ -148,16 +152,26 @@ def chapter_correction_details(plan, entry, raw):
 
 
 def correction_report(plan, entry, raw):
+    from correction_updates import changed_positions
+
     heading, changes = chapter_correction_details(plan, entry, raw)
     lines = [f'章节：{entry.filename}', f"更新时间：{datetime.now():%Y-%m-%d %H:%M:%S}", '']
-    if heading == '当前生效的纠音':
-        lines.append('未保存可对应到当前原文的历史明细。以下为本次生成采用的有效纠音。')
-    if changes:
-        lines.append(f'{heading}（{len(changes)} 处）')
-        for change in changes:
+    effective = changes if heading == '当前生效的纠音' else changed_positions(raw, [], plan.rules, entry.filename)
+    pending = {(change['offset'], change['term'], change['after']): change
+               for change in changes if heading == '本次纠音修改'}
+    lines.append(f'当前生效的纠音（{len(effective)} 处）')
+    for change in effective:
+        key = (change['offset'], change['term'], change['after'])
+        latest = pending.pop(key, None)
+        note = ''
+        if latest:
+            note = ('（本次新增）' if latest['before'] == change['term']
+                    else f"（本次修改，原读法：{latest['before']}）")
+        lines.append(f"第 {change['line']} 行｜{change['before']} → {change['after']}{note}")
+    if pending:
+        lines.extend(('', f'本次其他改动（{len(pending)} 处）'))
+        for change in pending.values():
             lines.append(f"第 {change['line']} 行｜{change['before']} → {change['after']}")
-    else:
-        lines.append('本章没有可定位的纠音明细。')
     return '\n'.join(lines) + '\n'
 
 
@@ -193,6 +207,26 @@ def publish_rebuilt_chapter(plan, entry, staged_path, stop_check=lambda: False):
     if plan.backup_dir.is_symlink():
         raise ValueError('纠音备份目录是链接，请改用普通目录。')
     backup, record = backup_pair_paths(plan.backup_dir, entry.output)
+    if not plan.replace_original:
+        record_created = False
+        audio_created = False
+        try:
+            with record.open('x', encoding='utf-8') as saved:
+                record_created = True
+                saved.write(report)
+            read_planned_chapter(plan, entry)
+            if stop_check():
+                raise InterruptedError('已停止，原音频已保留')
+            os.link(staged_path, backup)
+            audio_created = True
+            staged_path.unlink()
+        except Exception:
+            if audio_created:
+                backup.unlink(missing_ok=True)
+            if record_created:
+                record.unlink(missing_ok=True)
+            raise
+        return backup
     backup_created = False
     try:
         with entry.output.open('rb') as old, backup.open('xb') as saved:
@@ -290,7 +324,7 @@ class RebuildChaptersDialog(simpledialog.Dialog):
         self.locate_btn.pack(anchor='e', pady=(4, 0))
         self.details_table.bind('<<TreeviewSelect>>', lambda _event: self.locate_btn.configure(
             state='normal' if self.details_table.selection() else 'disabled'))
-        self.backup_label = ttk.Label(master, text='更新成功后可在“纠音备份”查看旧音频和纠音记录。失败或停止时保留旧文件。', wraplength=620)
+        self.backup_label = ttk.Label(master, text='已有音频的章节会把新版 MP3 和纠音记录存入“纠音备份”，主目录的音频保留。', wraplength=620)
         self.backup_label.pack(anchor='w', pady=(10, 4))
         ttk.Label(master, text='Edge TTS 需要联网，将发送勾选章节的朗读正文。', foreground='#555555').pack(anchor='w')
         self.message = tk.StringVar(value=self.selection_summary())

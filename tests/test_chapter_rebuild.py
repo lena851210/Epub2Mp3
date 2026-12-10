@@ -1,6 +1,7 @@
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -75,7 +76,7 @@ class ChapterRebuildTests(unittest.TestCase):
             self.assertEqual(len(find_rule_locations(folder, rules, 'book')), 1)
 
     @patch('generation_manager._process_audio_chunk')
-    def test_success_bypasses_existing_file_skip_and_backs_up_before_replacing(self, process):
+    def test_success_preserves_original_and_archives_corrected_audio(self, process):
         with tempfile.TemporaryDirectory() as folder:
             plan = self.sample(folder)
             entry = plan.entries[0]
@@ -89,13 +90,13 @@ class ChapterRebuildTests(unittest.TestCase):
             process.side_effect = write
             generator = RebuildGeneration(plan)
             generator.generate_rebuilt_files(plan)
-            self.assertEqual(entry.output.read_bytes(), b'new-audio')
-            self.assertEqual((plan.backup_dir / entry.output.name).read_bytes(), b'old-audio')
+            self.assertEqual(entry.output.read_bytes(), b'old-audio')
+            self.assertEqual((plan.backup_dir / entry.output.name).read_bytes(), b'new-audio')
             self.assertEqual(plan.backup_dir, plan.out_dir / '纠音备份')
             record = plan.backup_dir / '008 章节_纠音记录.txt'
             self.assertIn('当前生效的纠音', record.read_text(encoding='utf-8'))
             self.assertIn('第 2 行｜屏住 → 丙住', record.read_text(encoding='utf-8'))
-            self.assertIn('旧音频已备份并替换', generator.set_file_status.call_args.args[1])
+            self.assertIn('纠音版已存入纠音备份', generator.set_file_status.call_args.args[1])
             self.assertFalse(list(plan.out_dir.glob('.reading-update-*')))
 
     def test_repeated_update_preserves_pairs_and_records_incremental_changes(self):
@@ -104,10 +105,11 @@ class ChapterRebuildTests(unittest.TestCase):
             entry = original.entries[0]
             raw = read_planned_chapter(original, entry)
             first_rules = original.rules
+            second_rules = [*first_rules, rule('呼吸', '呼西', id='second')]
             for version, before, after in (
                 (1, [], first_rules),
-                (2, first_rules, [rule(replacement='秉住')]),
-                (3, [rule(replacement='秉住')], []),
+                (2, first_rules, second_rules),
+                (3, second_rules, first_rules),
             ):
                 changes = changed_positions(raw, before, after, entry.filename)
                 plan = build_rebuild_plan(original.directory, original.out_dir,
@@ -117,16 +119,23 @@ class ChapterRebuildTests(unittest.TestCase):
                 publish_rebuilt_chapter(plan, plan.entries[0], staged)
 
             expected = {
-                '008 章节': (b'old-audio', '屏住 → 丙住'),
-                '008 章节（2）': (b'new-audio-1', '丙住 → 秉住'),
-                '008 章节（3）': (b'new-audio-2', '秉住 → 屏住'),
+                '008 章节': (b'new-audio-1', '屏住 → 丙住'),
+                '008 章节（2）': (b'new-audio-2', '呼吸 → 呼西'),
+                '008 章节（3）': (b'new-audio-3', '呼西 → 呼吸'),
             }
             self.assertEqual(len(list(original.backup_dir.iterdir())), 6)
             for stem, (audio, change) in expected.items():
                 self.assertEqual((original.backup_dir / f'{stem}.mp3').read_bytes(), audio)
                 report = (original.backup_dir / f'{stem}_纠音记录.txt').read_text(encoding='utf-8')
-                self.assertIn(f'本次纠音修改（1 处）\n第 2 行｜{change}', report)
-            self.assertEqual(entry.output.read_bytes(), b'new-audio-3')
+                self.assertEqual(report.count(f'第 2 行｜{change}'), 1)
+                if '（3）' in stem:
+                    self.assertIn(f'本次其他改动（1 处）\n第 2 行｜{change}', report)
+                else:
+                    self.assertIn(f'第 2 行｜{change}（本次新增）', report)
+            cumulative = (original.backup_dir / '008 章节（2）_纠音记录.txt').read_text(encoding='utf-8')
+            self.assertIn('当前生效的纠音（2 处）', cumulative)
+            self.assertIn('第 2 行｜屏住 → 丙住', cumulative)
+            self.assertEqual(entry.output.read_bytes(), b'old-audio')
 
     def test_failed_or_stopped_synthesis_keeps_old_audio_and_cleans_stage(self):
         for result in (TTSResult.FAILED, TTSResult.STOPPED):
@@ -158,7 +167,7 @@ class ChapterRebuildTests(unittest.TestCase):
     def test_backup_or_replace_failure_preserves_old_file(self):
         for failure in ('copy', 'replace'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as folder:
-                plan = self.sample(folder)
+                plan = replace(self.sample(folder), replace_original=True)
                 entry = plan.entries[0]
                 staged = plan.out_dir / 'stage.mp3'
                 staged.write_bytes(b'new-audio')
@@ -178,7 +187,7 @@ class ChapterRebuildTests(unittest.TestCase):
             with self.assertRaises(InterruptedError):
                 publish_rebuilt_chapter(plan, entry, staged, stop_check=Mock(side_effect=[False, True]))
             self.assertEqual(entry.output.read_bytes(), b'old-audio')
-            self.assertEqual((plan.backup_dir / entry.output.name).read_bytes(), b'old-audio')
+            self.assertFalse(list(plan.backup_dir.iterdir()))
 
     def test_missing_audio_is_created_and_empty_new_audio_is_rejected(self):
         with tempfile.TemporaryDirectory() as folder:

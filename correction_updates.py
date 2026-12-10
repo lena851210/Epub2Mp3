@@ -41,6 +41,20 @@ def _output_state(out_dir, source):
         return None, str(error)
 
 
+def _receipt_matches_file(receipt, out_dir, primary_stamp):
+    archive_name = receipt.get('archive')
+    stamp = primary_stamp
+    if archive_name:
+        if not isinstance(archive_name, str) or Path(archive_name).name != archive_name or not archive_name.endswith('.mp3'):
+            return False
+        folder = Path(out_dir) / '纠音备份'
+        try:
+            stamp = None if folder.is_symlink() else fingerprint(folder / archive_name)
+        except (OSError, ValueError):
+            return False
+    return stamp is not None and receipt['file'] == list(stamp)
+
+
 def changed_positions(raw, before, after, source):
     """只记录有效替换发生变化的位置，不把命中过的所有词条冒充本次修改。"""
     digest = text_hash(raw)
@@ -167,6 +181,29 @@ class CorrectionUpdateStore:
             book = self._load()['books'].get(_key(directory, out_dir), {})
             return deepcopy(book.get('pending', {}))
 
+    def latest_book_voice_profile(self, directory, out_dir):
+        """Restore the last successful settings independently of later MP3 file changes."""
+        with _LOCK:
+            book = self._load()['books'].get(_key(directory, out_dir), {})
+            receipts = sorted(book.get('rendered', {}).values(), key=lambda item: item['file'][3], reverse=True)
+            for receipt in receipts:
+                profile = receipt.get('voice_profile')
+                if (not isinstance(profile, list) or len(profile) != 6 or profile[0] not in ('Edge', 'Qwen')
+                        or not all(isinstance(value, str) for value in profile[:3])
+                        or not all(type(value) in (int, float) for value in profile[3:])):
+                    continue
+                return profile
+            return None
+
+    def latest_correction_audio(self, directory, out_dir, filename):
+        """Return the recorded correction audio if the file still matches."""
+        with _LOCK:
+            book = self._load()['books'].get(_key(directory, out_dir), {})
+            receipt = book.get('rendered', {}).get(filename, {})
+            if receipt.get('archive') and _receipt_matches_file(receipt, out_dir, None):
+                return Path(out_dir) / '纠音备份' / receipt['archive']
+            return None
+
     def record_change(self, directory, out_dir, before, after):
         """逐章比较实际朗读正文；同章多次变动合并，停用和删除也计入。"""
         before = resolve_rules(before, '', directory)
@@ -192,10 +229,10 @@ class CorrectionUpdateStore:
             book = self._book(data, directory, out_dir)
             for name, (old, new, positions) in changes.items():
                 current_stamp, blocked = _output_state(out_dir, name)
-                current_file = list(current_stamp) if current_stamp is not None else None
                 receipt = book['rendered'].get(name)
                 baseline = book['pending'].get(name, {}).get('baseline', old)
-                if new == baseline or not blocked and receipt and receipt['text'] == new and receipt['file'] == current_file:
+                if new == baseline or (not blocked and receipt and receipt['text'] == new
+                                       and _receipt_matches_file(receipt, out_dir, current_stamp)):
                     book['pending'].pop(name, None)
                 else:
                     details = merge_changes(book['pending'].get(name, {}).get('changes', []), positions)
@@ -232,7 +269,8 @@ class CorrectionUpdateStore:
                         stamp, blocked = _output_state(out_dir, name)
                     except (OSError, ValueError) as error:
                         stamp, blocked = None, str(error)
-                    if not blocked and receipt and receipt['text'] == digest and stamp is not None and receipt['file'] == list(stamp):
+                    if (not blocked and receipt and receipt['text'] == digest
+                            and _receipt_matches_file(receipt, out_dir, stamp)):
                         book['pending'].pop(name)
                     else:
                         book['pending'][name]['current'] = digest
@@ -240,11 +278,16 @@ class CorrectionUpdateStore:
             self._save(data)
             return deepcopy(book['pending'])
 
-    def generated(self, directory, out_dir, filename, prepared_text):
+    def generated(self, directory, out_dir, filename, prepared_text, *, voice_profile=None, archive=None):
         """只在完整 MP3 成功发布后调用；旧任务不能清除后来的纠音变动。"""
         if not _chapter(filename):
             raise ValueError('生成记录的章节名无效。')
         output = validate_single_chapter_output(Path(out_dir), filename)
+        if archive is not None:
+            output = Path(archive)
+            folder = Path(out_dir) / '纠音备份'
+            if output.parent != folder or folder.is_symlink():
+                raise ValueError('纠音音频不在备份目录内。')
         stamp = fingerprint(output)
         if stamp is None:
             raise ValueError('完整音频尚未生成，不能标记为已更新。')
@@ -253,6 +296,10 @@ class CorrectionUpdateStore:
             data = self._load()
             book = self._book(data, directory, out_dir)
             book['rendered'][filename] = dict(text=digest, file=list(stamp))
+            if archive is not None:
+                book['rendered'][filename]['archive'] = output.name
+            if voice_profile is not None:
+                book['rendered'][filename]['voice_profile'] = voice_profile
             pending = book['pending'].get(filename)
             if pending and pending['current'] == digest:
                 book['pending'].pop(filename)

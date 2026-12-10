@@ -233,6 +233,11 @@ class AudioProcessorTests(unittest.TestCase):
             root = Path(temp_dir)
             cover_path = root / "cover.jpg"
             cover_path.write_bytes(b"cover-image")
+            def write_metadata(path, **_kwargs):
+                with open(path, 'ab') as output:
+                    output.write(b'-metadata')
+                return True
+            embed_mock.side_effect = write_metadata
 
             def tts_with_retry(_text, output_file, **_kwargs):
                 Path(output_file).write_bytes(b"audio")
@@ -261,7 +266,7 @@ class AudioProcessorTests(unittest.TestCase):
 
             self.assertEqual(output_path, TTSResult.SUCCESS)
             embed_mock.assert_called_once_with(
-                build_output_path(str(root), ["001 测试.txt"], 1),
+                embed_mock.call_args.args[0],
                 cover_path=str(cover_path),
                 metadata={
                     "title": "001 测试",
@@ -269,6 +274,7 @@ class AudioProcessorTests(unittest.TestCase):
                     "artist": "测试作者",
                 },
             )
+            self.assertEqual(Path(build_output_path(str(root), ["001 测试.txt"], 1)).read_bytes(), b'audio-metadata')
             self.assertTrue(any("含书籍信息" in status for status in statuses))
 
     def test_failed_segment_never_creates_formal_mp3_and_cleans_partial_temp(self):

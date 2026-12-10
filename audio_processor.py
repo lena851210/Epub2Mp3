@@ -4,18 +4,25 @@
 """
 
 import os
+import hashlib
+import json
+import logging
 import re
 import shutil
 import subprocess
 import tempfile
-import time
+import wave
+from pathlib import Path
+from time import perf_counter
 from typing import Dict, List, Tuple, Optional
+from uuid import uuid4
 
 from pydub import AudioSegment
 
 from models import TTSResult
 
 from models import sanitize_filename
+from qwen_resume_cache import write_manifest
 
 
 _CN_DIGITS = "零一二三四五六七八九"
@@ -403,11 +410,29 @@ def prepare_reading_text(text: str, voice: str, enabled: bool = True, rules=None
     if rules is not None:
         from pronunciation_store import apply_rules, text_hash
         if enabled and source:
+            raw_hash, prepared_hash = text_hash(text), text_hash(normalized)
+            current_positions = {
+                (rule['book'], rule['term'], rule.get('sample', ''), rule['replacement'],
+                 bool(rule.get('use_original')))
+                for rule in rules
+                if rule['enabled'] and (pos := rule.get('occurrence')) and pos['source'] == source
+                and pos['raw_hash'] == raw_hash and pos['prepared_hash'] == prepared_hash
+                and rule.get('sample', '').count(rule['term']) == 1
+                and text.count(rule.get('sample', '')) == 1
+                and text.index(rule.get('sample', '')) + rule.get('sample', '').index(rule['term']) == pos['raw_offset']
+            }
+            applicable = []
             for rule in rules:
                 position = rule.get('occurrence')
                 if rule['enabled'] and position and position['source'] == source:
-                    if position['raw_hash'] != text_hash(text) or position['prepared_hash'] != text_hash(normalized):
+                    if position['raw_hash'] != raw_hash or position['prepared_hash'] != prepared_hash:
+                        key = (rule['book'], rule['term'], rule.get('sample', ''), rule['replacement'],
+                               bool(rule.get('use_original')))
+                        if key in current_positions:
+                            continue
                         raise ValueError(f'“{rule["term"]}”的仅此处位置已失效，请重新定位或停用旧词条。')
+                applicable.append(rule)
+            rules = applicable
         return apply_rules(normalized, rules, source, text_hash(normalized)) if enabled else normalized
     return correct_verified_pronunciations(normalized, voice, enabled)
 
@@ -625,6 +650,29 @@ def embed_cover_art(mp3_path: str, cover_path: str) -> bool:
 
 
 # ====== 【函数2】音频处理核心函数 ======
+def _encode_wav_segments(segments, output_path, workdir):
+    """Join PCM without loading the whole chapter into memory."""
+    with tempfile.TemporaryDirectory(prefix='.pcm-stage-', dir=workdir) as folder:
+        combined_path = os.path.join(folder, 'chapter.wav')
+        if not segments:
+            raise ValueError('没有可导出的语音分段。')
+        with wave.open(os.fspath(segments[0]), 'rb') as first:
+            expected = (first.getnchannels(), first.getsampwidth(), first.getframerate())
+        with wave.open(combined_path, 'wb') as combined:
+            combined.setnchannels(expected[0])
+            combined.setsampwidth(expected[1])
+            combined.setframerate(expected[2])
+            for path in segments:
+                with wave.open(os.fspath(path), 'rb') as segment:
+                    params = (segment.getnchannels(), segment.getsampwidth(), segment.getframerate())
+                    if params != expected or not segment.getnframes():
+                        raise ValueError('音频分段为空或格式不一致。')
+                    while data := segment.readframes(65536):
+                        combined.writeframesraw(data)
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', combined_path,
+                        '-c:a', 'libmp3lame', '-b:a', '96k', output_path], check=True)
+
+
 def _process_audio_chunk(
     text,
     out_dir,
@@ -646,6 +694,13 @@ def _process_audio_chunk(
     cover_path: Optional[str] = None,
     book_metadata: Optional[Dict[str, str]] = None,
     track_number: Optional[int] = None,
+    split_text=preprocess_text,
+    inter_chunk_pause_ms=800,
+    resume_dir=None,
+    resume_identity=None,
+    resume_completed=None,
+    segment_format='mp3',
+    log_export_time=None,
 ):
     """
     处理一个音频块（包含文本合成和音频合并）
@@ -668,8 +723,24 @@ def _process_audio_chunk(
                 set_file_status(name, "已存在(跳过)", spinning=False)
         return TTSResult.SUCCESS
 
-    paras = preprocess_text(text)
+    paras = split_text(text)
     total_paras = max(1, len(paras))
+    cache_dir = None
+    if resume_dir is not None:
+        key = hashlib.sha256(json.dumps(
+            [1, os.path.basename(opath), resume_identity, paras, segment_format], ensure_ascii=False
+        ).encode('utf-8')).hexdigest()
+        candidate = os.path.join(resume_dir, key)
+        try:
+            if os.path.islink(resume_dir) or os.path.islink(candidate):
+                raise OSError('缓存目录是链接')
+            os.makedirs(candidate, exist_ok=True)
+            cache_dir = candidate
+            if len(file_list) == 1:
+                write_manifest(Path(candidate), file_list[0],
+                               hashlib.sha256(text.encode('utf-8')).hexdigest(), resume_identity)
+        except OSError as error:
+            logging.getLogger(__name__).warning('Cannot open audio resume cache: %s', error)
 
     leader = file_list[0]
     for idx, name in enumerate(file_list):
@@ -680,6 +751,7 @@ def _process_audio_chunk(
         set_file_progress(name, 0.0)
 
     tempfiles: List[str] = []
+    disposable: List[str] = []
     ok = True
 
     for j, p in enumerate(paras, 1):
@@ -689,7 +761,22 @@ def _process_audio_chunk(
                 set_file_status(name, "已中断", spinning=False)
             break
 
-        tfile = os.path.join(out_dir, f"__tmp_{os.getpid()}_{int(time.time()*1000)}_{j}.mp3")
+        cached = os.path.join(cache_dir, f'{j}.{segment_format}') if cache_dir else None
+        if cached and not os.path.islink(cached) and os.path.isfile(cached):
+            ffmpeg = shutil.which('ffmpeg')
+            try:
+                valid = ffmpeg and subprocess.run(
+                    [ffmpeg, '-v', 'error', '-xerror', '-i', cached, '-f', 'null', '-'],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                valid = False
+            if valid:
+                tempfiles.append(cached)
+                set_file_status(leader, f'继续合成：已复用第 {j}/{total_paras} 段', spinning=True)
+                set_file_progress(leader, j / total_paras * 100.0)
+                continue
+
+        tfile = os.path.join(out_dir, f"__tmp_{uuid4().hex}_{j}.{segment_format}")
         bn = os.path.basename(tfile)
 
         set_file_status(leader, f"合成中 {bn} ({j}/{total_paras})", spinning=True)
@@ -717,6 +804,14 @@ def _process_audio_chunk(
                 set_file_status(name, "失败：合并中断", spinning=False)
             break
 
+        if cached and os.path.isfile(tfile) and os.path.getsize(tfile):
+            try:
+                os.replace(tfile, cached)
+                tfile = cached
+            except OSError as error:
+                logging.getLogger(__name__).warning('Cannot save audio resume segment: %s', error)
+        if tfile != cached:
+            disposable.append(tfile)
         tempfiles.append(tfile)
         percent = j / total_paras * 100.0
         for name in file_list:
@@ -726,26 +821,38 @@ def _process_audio_chunk(
         for name in file_list:
             set_file_status(name, f"合并音频（{len(tempfiles)} 段）", spinning=(name == leader))
 
+        staged_path = None
         try:
             dur_str = None
 
-            if len(tempfiles) == 1:
-                shutil.move(tempfiles[0], opath)
-                dur_str = get_mp3_duration_str(opath)
+            with tempfile.NamedTemporaryFile(prefix='.audio-stage-', suffix='.mp3', dir=out_dir, delete=False) as stage:
+                staged_path = stage.name
+
+            if segment_format == 'wav':
+                set_file_status(leader, '导出 MP3...', spinning=True)
+                export_started = perf_counter()
+                _encode_wav_segments(tempfiles, staged_path, out_dir)
+                if log_export_time:
+                    log_export_time(leader, perf_counter() - export_started)
+                dur_str = get_mp3_duration_str(staged_path)
+            elif len(tempfiles) == 1:
+                shutil.copyfile(tempfiles[0], staged_path)
+                dur_str = get_mp3_duration_str(staged_path)
             else:
                 combined = AudioSegment.empty()
                 for tf in tempfiles:
                     audio = AudioSegment.from_file(tf, format="mp3")
                     combined += audio
-                    combined += AudioSegment.silent(duration=800)
+                    if inter_chunk_pause_ms:
+                        combined += AudioSegment.silent(duration=inter_chunk_pause_ms)
 
                 for name in file_list:
                     set_file_status(name, "导出 MP3...", spinning=(name == leader))
 
-                combined.export(opath, format="mp3")
+                combined.export(staged_path, format="mp3")
                 dur_str = seconds_to_str(int(round(len(combined) / 1000)))
 
-            for tf in tempfiles:
+            for tf in disposable:
                 if os.path.exists(tf):
                     try:
                         os.remove(tf)
@@ -764,10 +871,23 @@ def _process_audio_chunk(
                 for name in file_list:
                     set_file_status(name, "正在写入书籍信息...", spinning=(name == leader))
                 metadata_written = embed_mp3_metadata(
-                    opath,
+                    staged_path,
                     cover_path=cover_path,
                     metadata=audio_metadata,
                 )
+
+            if stop_flag_check():
+                for name in file_list:
+                    set_file_status(name, '已中断', spinning=False)
+                return TTSResult.STOPPED
+            # Hard-link creation fails if another file appeared while processing.
+            # This prevents replacing user output in that race.
+            os.link(staged_path, opath)
+            if cache_dir:
+                if resume_completed is None:
+                    shutil.rmtree(cache_dir, ignore_errors=True)
+                else:
+                    resume_completed.append(cache_dir)
 
             status_details = []
             if dur_str:
@@ -791,15 +911,18 @@ def _process_audio_chunk(
             set_error(file_list[0], e)
             for name in file_list:
                 set_file_status(name, "失败：合并/导出错误", spinning=False)
-            for tf in tempfiles:
+            for tf in disposable:
                 if os.path.exists(tf):
                     try:
                         os.remove(tf)
                     except Exception:
                         pass
             return TTSResult.FAILED
+        finally:
+            if staged_path and os.path.exists(staged_path):
+                os.remove(staged_path)
 
-    for tf in tempfiles:
+    for tf in disposable:
         try:
             os.remove(tf)
         except Exception:
