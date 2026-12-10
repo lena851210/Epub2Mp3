@@ -17,7 +17,7 @@ concurrency:
 jobs:
   unittest:
     name: macOS / Python 3.12 / unittest
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 10
 
     steps:
