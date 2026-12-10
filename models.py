@@ -14,8 +14,9 @@ import warnings
 from enum import Enum
 from typing import Dict, Any, List, Tuple
 
-from bs4 import BeautifulSoup, NavigableString, Tag, XMLParsedAsHTMLWarning
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag, XMLParsedAsHTMLWarning
 import edge_tts
+from text_cleanup import remove_promotional_content, clean_epub_reading_text
 
 # ====== 常量定义 ======
 BASE_WORDS_PER_MINUTE = 300
@@ -57,10 +58,12 @@ VOICE_MAPPING = {
 }
 
 # HTML 标签分类
-BLOCK_TAGS = ("h1","h2","h3","h4","h5","h6","p","li","dd","dt","blockquote","pre","article","section","div")
+HEADING_TAGS = ("h1","h2","h3","h4","h5","h6")
+BLOCK_TAGS = HEADING_TAGS + ("p","li","dd","dt","blockquote","pre","article","section","div")
 INLINE_UNWRAP = ("a","span","em","strong","b","i","u","font","mark","small","sub","sup","code","kbd","s")
 REMOVE_TAGS = ("script","style","header","footer","nav","aside","figure","figcaption","table","svg","img","video","audio","noscript")
-NOISE_KEYWORDS = ("footnote","note","noteref","citation","cite","ref","xref","header","footer","copyright","pagebreak","page-num","toc","index")
+# ref/ref1 也用于人物小传和引文的排版，不能单凭类名判定为脚注。
+NOISE_KEYWORDS = ("footnote","note","noteref","citation","cite","xref","header","footer","copyright","pagebreak","page-num","toc","index")
 
 
 # ====== 【Class 1】配置管理器 ======
@@ -92,6 +95,8 @@ class ConfigManager:
             try:
                 with open(self.config_file, "r", encoding="utf-8") as f:
                     cfg = json.load(f)
+                    # 纠音改由个人词库逐条控制，旧总开关不再影响转换。
+                    cfg.pop('pronunciation_corrections', None)
                     for key in default:
                         if key not in cfg:
                             cfg[key] = default[key]
@@ -273,6 +278,7 @@ class EdgeTTSWrapper:
         """文本转语音；支持单 segment 总超时和用户主动取消。"""
         edge_voice = self._resolve_voice_code(voice)
 
+
         async def _synth():
             communicate = edge_tts.Communicate(
                 text,
@@ -358,38 +364,64 @@ def looks_like_noise(node: Any) -> bool:
     # 不少 EPUB 会给正文标题加上 sigil_toc_id_x 锚点。
     # 它们是“目录定位到正文”的标记，不是目录噪音。
     try:
-        if getattr(node, "name", "") in ("h1", "h2", "h3", "h4", "h5", "h6"):
+        if getattr(node, "name", "") in HEADING_TAGS:
             return False
-        if isinstance(node, Tag) and node.find_parent(("h1", "h2", "h3", "h4", "h5", "h6")):
+        if isinstance(node, Tag) and node.find_parent(HEADING_TAGS):
             return False
     except Exception:
         pass
 
     attrs = safe_node_attrs(node)
-    return any(k in attrs for k in NOISE_KEYWORDS)
+    # 匹配语义属性词，不能因 notebook / preference 等普通类名包含 note / ref 而删正文。
+    return any(re.search(rf'(?:^|[\s_-]){re.escape(k)}s?(?:$|[\s_-]|\d)', attrs) for k in NOISE_KEYWORDS)
+
+
+_FIGURE_LABEL_RE = re.compile(r"^图\s*([0-9]+(?:[-－–—.．][0-9]+)*)(?![0-9])")
 
 
 def remove_image_only_captions(soup: BeautifulSoup):
-    """移除只为相邻图片服务的简短图注。
-
-    只处理“图片后紧跟 + 以 ▲/△ 开头”的明确结构，
-    避免按字数删除正文中有意义的短句。
-    """
+    """只删除图片旁、结构明确的短图题，返回被移除的图号。"""
+    removed_labels = set()
+    candidates = []
     for image in list(soup.find_all("img")):
-        try:
-            image_block = image.parent if isinstance(image.parent, Tag) else image
-            caption = image_block.find_next_sibling()
-            while isinstance(caption, NavigableString) and not str(caption).strip():
-                caption = caption.next_sibling
+        parent = image.parent
+        # 同一容器内（img 与 p 并列），或图片独占块的紧邻兄弟。
+        for sibling in (image.find_previous_sibling(), image.find_next_sibling()):
+            if isinstance(sibling, Tag) and sibling.name in ("p", "figcaption") and sibling.find("img") is None:
+                candidates.append(sibling)
+        image_block = parent if isinstance(parent, Tag) and parent.name not in ("body", "html") and not parent.get_text(strip=True) else image
+        for sibling in (image_block.find_previous_sibling(), image_block.find_next_sibling()):
+            if isinstance(sibling, Tag) and sibling.name in ("p", "div", "figcaption") and sibling.find("img") is None:
+                candidates.append(sibling)
 
-            if not isinstance(caption, Tag):
-                continue
-
-            caption_text = text_of(caption).strip()
-            if caption_text.startswith(("▲", "△")) and len(caption_text) <= 80:
-                caption.decompose()
-        except Exception:
+    seen = set()
+    for caption in candidates:
+        if id(caption) in seen or caption.parent is None:
             continue
+        seen.add(id(caption))
+        caption_text = text_of(caption).strip()
+        label = _FIGURE_LABEL_RE.match(caption_text)
+        # 不删包含完整解释句的长图注；也不把“图1-1说明了……”当图题。
+        suffix = caption_text[label.end():] if label else ""
+        numbered_title = bool(label and (not suffix or suffix[0].isspace() or suffix[0] in "：:"))
+        if (numbered_title and len(caption_text) <= 120 and not re.search(r"[。！？!?]", caption_text)) or (caption_text.startswith(("▲", "△")) and len(caption_text) <= 80):
+            if label:
+                removed_labels.add(label.group(1))
+            caption.decompose()
+    return removed_labels
+
+
+def remove_simple_figure_references(text: str, labels) -> str:
+    """仅清理已删除图题的简单指引，不删除解释性正文或未知图号。"""
+    for label in sorted(labels, key=len, reverse=True):
+        number = re.escape(label)
+        reference = rf"(?:参见|请见|见)图\s*{number}(?![0-9\-－–—.．][0-9]|[0-9])"
+        shown = rf"如图\s*{number}(?![0-9\-－–—.．][0-9]|[0-9])所示"
+        phrase = rf"(?:{reference}|{shown})"
+        text = re.sub(rf"[（(]\s*{phrase}\s*[）)]", "", text)
+        # 要求指引后是逗号、句末或换行，保护“见图1-1中的曲线”等句子。
+        text = re.sub(rf"[，,、]?\s*{phrase}(?:[，,]|(?=[。；;！？!?\n]|$))", "", text)
+    return text
 
 
 def prepare_soup(html: str) -> BeautifulSoup:
@@ -401,7 +433,7 @@ def prepare_soup(html: str) -> BeautifulSoup:
         soup = BeautifulSoup(html, "lxml")
     
     # 图片本身会在下一步删除，先借助它与图注的位置关系过滤无意义朗读。
-    remove_image_only_captions(soup)
+    removed_figure_labels = remove_image_only_captions(soup)
 
     # 删除不需要的标签
     for t in list(soup.find_all(REMOVE_TAGS)):
@@ -415,20 +447,19 @@ def prepare_soup(html: str) -> BeautifulSoup:
         try:
             if looks_like_noise(t):
                 t.decompose()
-            elif t.get('role') in ['note', 'comment', 'footnote']:
+            elif t.get('role') in ['note', 'comment', 'footnote', 'doc-footnote', 'doc-endnote', 'doc-noteref']:
                 t.decompose()
             elif any(keyword in (t.get('class') or []) for keyword in ['note', 'footnote', 'annotation', 'comment']):
                 t.decompose()
         except Exception:
             continue
     
-    # 转换 br 为换行
-    for br in soup.find_all("br"):
-        try:
-            br.replace_with(NavigableString("\n"))
-        except Exception:
-            pass
-    
+    # 只去掉结构明确的脚注链接；保留年份 (2024)、数学指数和正文中的数字列表。
+    for anchor in list(soup.find_all('a', href=True)):
+        if re.fullmatch(r'#(?:fn|footnotes?|notes?|endnotes?)[_.-]?\d+', anchor.get('href', ''), re.I):
+            if re.fullmatch(r'[\[【（(]?\d{1,3}[\]】）)]?|[①-⑳†‡*]', anchor.get_text(strip=True)):
+                anchor.decompose()
+
     # 展开内联标签
     for tagname in INLINE_UNWRAP:
         for t in list(soup.find_all(tagname)):
@@ -437,22 +468,18 @@ def prepare_soup(html: str) -> BeautifulSoup:
             except Exception:
                 pass
     
-    # 删除引用标记
-    text_content = str(soup)
-    text_content = re.sub(r'【\d+】|\[\d+\]|\(\d+\)|<\d+>', '', text_content)
-    soup = BeautifulSoup(text_content, "lxml")
-    
+    soup.__dict__["_removed_figure_labels"] = removed_figure_labels
     return soup
 
 
 def extract_title_from_soup(soup: BeautifulSoup) -> str:
     """从 BeautifulSoup 中提取标题"""
-    for tag in ("h1","h2","h3","h4","h5","h6"):
+    for tag in HEADING_TAGS:
         el = soup.find(tag)
         if el:
             title_text = " ".join(el.stripped_strings)
             if title_text:
-                title_text = re.sub(r'^\d+\s*', '', title_text).strip()
+                title_text = re.sub(r'^\d+[.．、](?!\d)\s*', '', title_text).strip()
                 if title_text:
                     return title_text
     
@@ -460,7 +487,7 @@ def extract_title_from_soup(soup: BeautifulSoup) -> str:
     if title_el:
         title_text = " ".join(title_el.stripped_strings)
         if title_text:
-            title_text = re.sub(r'^\d+\s*', '', title_text).strip()
+            title_text = re.sub(r'^\d+[.．、](?!\d)\s*', '', title_text).strip()
             return title_text
     
     return ""
@@ -478,40 +505,39 @@ def text_of(el: Tag) -> str:
 
 
 def soup_to_paragraphs(soup: BeautifulSoup) -> str:
-    """将 BeautifulSoup 转换为段落文本"""
+    """按正文顺序收集文本，保留块级标签之外的文字和显式换行。"""
     body = soup.body if soup.body else soup
-    
- 
-    # 临时：不移除标题标签（h1~h6）
-    # for tag in ("h1","h2","h3","h4","h5","h6"):
-    #     for h in body.find_all(tag):
-    #         h.decompose()
-    
     paras: List[str] = []
-    for blk in list(body.find_all(BLOCK_TAGS)):
-        try:
-            # 优先提取没有更细块级子元素的叶子块。
-            # 如果按外层 div 提取，整章会被压成一个大段落，
-            # 也会让局部的脚注关键字误伤整章。
-            if blk.find(BLOCK_TAGS):
+    buffer: List[str] = []
+    current_owner = None
+
+    def flush():
+        # 源码缩进不等于正文换行；显式 br 在遍历时单独分段。
+        value = re.sub(r'\s+', ' ', ''.join(buffer)).strip()
+        if value:
+            paras.append(value)
+        buffer.clear()
+
+    for node in body.descendants:
+        if isinstance(node, Comment):
+            continue
+        if isinstance(node, Tag):
+            if node.name == 'br' and node.find_parent(HEADING_TAGS):
+                buffer.append(' ')
                 continue
-        except Exception:
-            pass
-        t = text_of(blk)
-        if t:
-            paras.append(t)
-    
-    if len(paras) <= 1:
-        whole = " ".join(s.strip() for s in body.stripped_strings) if hasattr(body, "stripped_strings") else ""
-        if whole:
-            parts = re.split(r"(?<=[。！？\.\?\!])\s+|\n{2,}|\r\n", whole)
-            parts = [p.strip() for p in parts if p.strip()]
-            if parts:
-                paras = parts
-    
-    txt = "\n\n".join(paras)
-    txt = normalize_whitespace(txt)
-    return txt
+            if node.name in BLOCK_TAGS or node.name == 'br':
+                flush()
+            continue
+        if not isinstance(node, NavigableString):
+            continue
+        # 非空字符串的块级归属改变时分段，外层直接文字也不会漏掉。
+        parent = node.find_parent(BLOCK_TAGS)
+        if parent is not current_owner:
+            flush()
+            current_owner = parent
+        buffer.append(str(node))
+    flush()
+    return normalize_whitespace('\n\n'.join(paras))
 
 
 def clean_text_from_html_bytes(html_bytes: bytes) -> Tuple[str, str]:
@@ -520,6 +546,9 @@ def clean_text_from_html_bytes(html_bytes: bytes) -> Tuple[str, str]:
     soup = prepare_soup(html_str)
     title = extract_title_from_soup(soup)
     text = soup_to_paragraphs(soup)
+    text = remove_simple_figure_references(text, soup.__dict__.get("_removed_figure_labels", set()))
+    text = remove_promotional_content(text)
+    text = clean_epub_reading_text(text)
     text = merge_broken_short_lines(text)
     text = normalize_whitespace(text)
     return title, text

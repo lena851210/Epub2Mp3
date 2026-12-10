@@ -13,6 +13,7 @@ import shutil
 import time
 import threading
 from typing import Optional
+from pathlib import Path
 
 from pydub import AudioSegment
 
@@ -20,6 +21,7 @@ from models import (
     ConfigManager,
     DurationEstimator,
     EdgeTTSWrapper,
+    TTSRequestStopped,
     VOICE_MAPPING,
     BASE_WORDS_PER_MINUTE,
     DEFAULT_PITCH,
@@ -28,9 +30,25 @@ from models import (
     DEFAULT_VOLUME,
     DEFAULT_WORDS_PER_MINUTE,
 )
+from pronunciation_store import PronunciationStore, resolve_rules, book_key
+from correction_updates import CorrectionUpdateStore
+from audio_processor import prepare_reading_text
+from qwen_engine import (
+    QwenEngine, QWEN_VOICE, QWEN_VOICES, QWEN_AUDIO_DEFAULTS, QWEN_AUDIO_LIMITS,
+    load_voice_references,
+    save_voice_reference, read_voice_description, update_voice_reference, archive_voice_reference,
+)
+from qwen_segments import qwen_chapter_excerpt
+from qwen_resume_cache import CACHE_NAME, asset_hash, cache_lock, scan_cache
+from qwen_voice_picker import QwenVoicePicker
+
 from epub_processor import convert_epub_to_txt
 from generation_manager import GenerationMixin
-from file_manager import FileManagerMixin, display_task_progress, display_task_status
+from file_manager import (
+    CHAPTER_COLUMNS, FileManagerMixin, chapter_status_group, display_task_progress, display_task_status,
+)
+
+CREATE_QWEN_VOICE = '＋ 创建音色…'
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -54,11 +72,18 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
 
     def __init__(self):
         self.config_mgr = ConfigManager(self._get_config_path())
+        self.pronunciation_store = PronunciationStore(os.path.join(os.path.dirname(self._get_config_path()), "pronunciation_rules.json"))
+        self.audio_update_store = CorrectionUpdateStore(self.pronunciation_store.path.with_name('pronunciation_audio_updates.json'))
         self.edge = EdgeTTSWrapper()
+        self.qwen_voice_dir = Path(self._get_config_path()).parent / 'outputs' / 'qwen-voices'
+        self._qwen_presets = dict(self.config_mgr.get('qwen', {}).get('preset_names', {}))
+        self._qwen_voices = load_voice_references(self.qwen_voice_dir, self._qwen_presets)
+        self.qwen = QwenEngine(voices=self._qwen_voices)
+        self.voice_design_dialog = None
         self.duration_estimator = DurationEstimator(BASE_WORDS_PER_MINUTE)
 
         self.root, self.drag_and_drop_available = self._create_root_window()
-        self.root.title("EPUB to MP3 - V2.0")
+        self.root.title("EPUB to MP3 - V2.3.0")
         self.root.geometry("960x680")
         self.root.minsize(720, 560)
         self.stop_flag = False
@@ -67,6 +92,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         self.generation_thread = None
         self.exit_after_stop = False
         self.is_previewing = False
+        self.preview_cancel_event = threading.Event()
         self.is_importing_epub = False
         self.task_files = []
         self.task_statuses = {}
@@ -193,9 +219,15 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         mid_actions = ttk.Frame(topbar)
         mid_actions.grid(row=0, column=1, sticky="w")
 
-        ttk.Button(mid_actions, text="【全选】", command=self.select_all_files, style="Toolbutton", width=8).pack(side="left", padx=(0, 6))
-        ttk.Button(mid_actions, text="【全不选】", command=self.unselect_all_files, style="Toolbutton", width=8).pack(side="left", padx=(0, 6))
-        ttk.Button(mid_actions, text="【反选】", command=self.invert_selection, style="Toolbutton", width=8).pack(side="left", padx=(0, 10))
+        self.chapter_selection_buttons = []
+        for label, command, padding in (
+            ("【全选】", self.select_all_files, 6),
+            ("【全不选】", self.unselect_all_files, 6),
+            ("【反选】", self.invert_selection, 10),
+        ):
+            button = ttk.Button(mid_actions, text=label, command=command, style="Toolbutton", width=8)
+            button.pack(side="left", padx=(0, padding))
+            self.chapter_selection_buttons.append(button)
 
         self.files_info_var = tk.StringVar(value="当前目录未加载")
         ttk.Label(mid_actions, textvariable=self.files_info_var, foreground="#666").pack(side="left")
@@ -212,8 +244,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         )
         self.import_epub_btn.pack(side="right")
 
-        columns = ("name", "est", "size", "chars", "status", "progress")
-        self.files_tree = ttk.Treeview(files_lf, columns=columns, show="tree headings")
+        self.files_tree = ttk.Treeview(files_lf, columns=tuple(CHAPTER_COLUMNS), show="tree headings")
         self.checkbox_unchecked_image = tk.PhotoImage(
             master=self.root,
             file=os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "checkbox_unchecked.png"),
@@ -223,12 +254,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
             file=os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "checkbox_checked.png"),
         )
         self.files_tree.heading("#0", text="选择", anchor="center")
-        self.files_tree.heading("name", text="章节")
-        self.files_tree.heading("est", text="预估时长")
-        self.files_tree.heading("size", text="大小(KB)")
-        self.files_tree.heading("chars", text="字数")
-        self.files_tree.heading("status", text="状态")
-        self.files_tree.heading("progress", text="进度")
+        self.setup_chapter_view()
 
         self.files_tree.column("#0", width=52, minwidth=44, anchor="center", stretch=False)
         self.files_tree.column("name", width=330, minwidth=250, anchor="w", stretch=True)
@@ -262,6 +288,11 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
 
         self.files_tree.bind("<Double-1>", self.on_tree_double_click)
         self.files_tree.bind("<Button-1>", self._on_tree_click)
+        self.files_tree.bind("<Button-3>", self.show_chapter_audio_menu)
+        if platform.system() == 'Darwin':
+            self.files_tree.bind("<Button-2>", self.show_chapter_audio_menu)
+            self.files_tree.bind("<Control-Button-1>", self.show_chapter_audio_menu)
+        self.chapter_audio_menu = tk.Menu(self.files_tree, tearoff=False)
 
         # =========================
         # Step 2：语音设置
@@ -270,7 +301,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         voice_lf.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         voice_lf.columnconfigure(1, weight=1)
 
-        ttk.Label(voice_lf, text="音色:").grid(row=0, column=0, padx=(0, 8), pady=(0, 6), sticky="w")
+        ttk.Label(voice_lf, text="音色:").grid(row=1, column=0, padx=(0, 8), pady=(0, 6), sticky="w")
 
         configured_voice = self.config_mgr.get("edge", {}).get("voice_name", DEFAULT_VOICE_NAME)
         default_voice_label = next(
@@ -291,28 +322,49 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
             values=self.edge.voices,
             state="readonly"
         )
-        self.voice_combo.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=(0, 6))
+        self.voice_combo.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=(0, 6))
+        saved_voice = self.config_mgr.get('qwen', {}).get('base_voice', QWEN_VOICE)
+        self._qwen_voice = saved_voice if saved_voice in self._qwen_voices else next(iter(self._qwen_voices))
+        self.qwen_picker = QwenVoicePicker(voice_lf, self.voice_var, lambda: self._qwen_voices,
+                                          CREATE_QWEN_VOICE, self._choose_qwen_voice, self._edit_designed_voice)
 
-        ttk.Button(
+        self.refresh_voice_btn = ttk.Button(
             voice_lf,
             text="刷新列表",
             command=self.refresh_voices,
             width=10,
             style="App.TButton",
-        ).grid(row=0, column=2, padx=(0, 6), pady=(0, 6), sticky="e")
+        )
+        self.refresh_voice_btn.grid(row=1, column=2, padx=(0, 6), pady=(0, 6), sticky="e")
         self.preview_btn = ttk.Button(
             voice_lf,
-            text="试听",
+            text="▶︎ 开始试听",
             command=self.preview_audio,
-            width=8,
+            width=12,
             style="App.TButton",
         )
-        self.preview_btn.grid(row=0, column=3, pady=(0, 6), sticky="e")
+        self.preview_btn.grid(row=1, column=3, padx=(0, 6), pady=(0, 6), sticky="e")
+        self.pronunciation_btn = ttk.Button(
+            voice_lf, text="读音纠正…", command=self.open_pronunciation_manager, style="App.TButton",
+        )
+        self.pronunciation_btn.grid(row=1, column=4, pady=(0, 6), sticky="e")
 
-        sliders = ttk.Frame(voice_lf)
-        sliders.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(4, 0))
-        for i in range(3):
-            sliders.columnconfigure(i, weight=1)
+        engine_row = ttk.Frame(voice_lf)
+        engine_row.grid(row=0, column=0, columnspan=5, sticky='ew', pady=(0, 8))
+        engine_picker = ttk.Frame(engine_row)
+        engine_picker.grid(row=0, column=0, padx=(0, 14), sticky='w')
+        ttk.Label(engine_picker, text='朗读引擎：').pack(side='left')
+        self.engine_var = tk.StringVar(value='Edge（需联网）')
+        self.engine_combo = ttk.Combobox(engine_picker, textvariable=self.engine_var,
+            values=('Edge（需联网）', 'Qwen（本地）'), state='readonly', width=14)
+        self.engine_combo.pack(side='left')
+        self.engine_combo.bind('<<ComboboxSelected>>', self._engine_changed)
+
+        slots = [ttk.Frame(engine_row) for _ in range(3)]
+        for column, slot in enumerate(slots, 1):
+            engine_row.columnconfigure(column, weight=1, uniform="voice_slider")
+            slot.grid(row=0, column=column, sticky='ew', padx=(6, 6))
+            slot.columnconfigure(0, weight=1)
 
         def make_slider(
             parent,
@@ -336,7 +388,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
             ttk.Button(
                 label_row,
                 text="↺",
-                command=lambda: var.set(reset_value),
+                command=lambda: var.set(reset_value() if callable(reset_value) else reset_value),
                 width=1,
                 cursor="pointinghand",
                 style="ResetIcon.TButton",
@@ -351,48 +403,44 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
             return frame
 
         def speed_text(value):
-            if value < 0.75:
-                description = "慢"
-            elif value <= 1.15:
-                description = "适中"
-            else:
-                description = "快"
             estimated_wpm = max(1, int(BASE_WORDS_PER_MINUTE * value))
-            return f"{description} · {value:.1f}x（约 {estimated_wpm} 字/分）"
-
-        def pitch_text(value):
-            if value < -5:
-                description = "低沉"
-            elif value > 5:
-                description = "明亮"
-            else:
-                description = "自然"
-            return f"{description} {value:+.0f}Hz"
-
-        def volume_text(value):
-            return f"{value:+.0f}%"
+            return f"{value:.1f}×（约 {estimated_wpm} 字/分）"
 
         self.speed_var = tk.DoubleVar(value=self.config_mgr.get("edge", {}).get("speed", DEFAULT_SPEED))
-        speed_frame = make_slider(
-            sliders,
-            "语速",
-            self.speed_var,
-            0.5,
-            2.0,
-            speed_text,
-            DEFAULT_SPEED,
-        )
-        speed_frame.grid(row=0, column=0, sticky="ew", padx=(0, 24))
-
         self.pitch_var = tk.DoubleVar(value=self.config_mgr.get("edge", {}).get("pitch", DEFAULT_PITCH))
-        make_slider(sliders, "音调", self.pitch_var, -50, 50, pitch_text, DEFAULT_PITCH).grid(
-            row=0, column=1, sticky="ew", padx=(0, 24)
-        )
-
         self.volume_var = tk.DoubleVar(value=self.config_mgr.get("edge", {}).get("volume", DEFAULT_VOLUME))
-        make_slider(sliders, "音量", self.volume_var, -100, 100, volume_text, DEFAULT_VOLUME).grid(
-            row=0, column=2, sticky="ew"
+        edge_controls = (
+            ('语速', self.speed_var, .5, 2.0, speed_text, DEFAULT_SPEED),
+            ('音高', self.pitch_var, -50, 50, lambda value: f'{value:+.0f} Hz', DEFAULT_PITCH),
+            ('音量', self.volume_var, -100, 100, lambda value: f'{value:+.0f}%', DEFAULT_VOLUME),
         )
+        self._qwen_audio_vars = tuple(tk.DoubleVar() for _ in range(3))
+        self._load_qwen_audio_settings()
+        qwen_labels = (
+            ('语速', lambda value: f'{value:.2f}×'),
+            ('音高', lambda value: f'{value:+.1f} 半音'),
+            ('明亮度', lambda value: f'{value:+.1f} dB'),
+        )
+        self.edge_sliders = []
+        self.qwen_sliders = []
+        for index, (slot, edge_control, (label, formatter), (low, high)) in enumerate(
+                zip(slots, edge_controls, qwen_labels, QWEN_AUDIO_LIMITS)):
+            edge = make_slider(slot, *edge_control)
+            qwen = make_slider(slot, label, self._qwen_audio_vars[index], low, high, formatter,
+                               lambda index=index: self._qwen_defaults()[index])
+            edge.grid(row=0, column=0, sticky='ew')
+            qwen.grid(row=0, column=0, sticky='ew')
+            self.edge_sliders.append(edge)
+            self.qwen_sliders.append(qwen)
+        engine_row.update_idletasks()
+        voice_lf.columnconfigure(2, minsize=self.refresh_voice_btn.winfo_reqwidth() + 6)
+        for slot, edge, qwen in zip(slots, self.edge_sliders, self.qwen_sliders):
+            slot.configure(width=max(edge.winfo_reqwidth(), qwen.winfo_reqwidth()),
+                           height=max(edge.winfo_reqheight(), qwen.winfo_reqheight()))
+            slot.grid_propagate(False)
+            qwen.grid_remove()
+        from pronunciation_preflight import PronunciationPreflight
+        self.pronunciation_preflight = PronunciationPreflight(self)
 
         def update_wpm(*args):
             estimated_wpm = max(1, int(BASE_WORDS_PER_MINUTE * self.speed_var.get()))
@@ -475,6 +523,9 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
             width=16,
             style="App.TButton",
         ).pack(side="left")
+        self.resume_cache_btn = ttk.Button(left_btns, text='续跑缓存…', command=self.manage_resume_cache,
+                                           style='App.TButton')
+        self.resume_cache_btn.pack(side='left', padx=(8, 0))
 
         right_btns = ttk.Frame(action_bar)
         right_btns.grid(row=0, column=1, sticky="e")
@@ -541,6 +592,9 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
 
+        if self.config_mgr.get('last_engine') == 'Qwen（本地）':
+            self.engine_var.set('Qwen（本地）')
+            self._engine_changed(refresh_files=False)
         if self.txt_dir.get() and os.path.isdir(self.txt_dir.get()):
             self.load_file_list(self.txt_dir.get())
 
@@ -590,7 +644,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
     def update_all_estimates(self):
         """更新所有文件的预估时长"""
         try:
-            for iid in self.files_tree.get_children():
+            for iid in self.selection_states:
                 chars = self.file_chars.get(iid, None)
                 if chars is None:
                     try:
@@ -599,6 +653,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
                     except Exception:
                         continue
                 self.files_tree.set(iid, "est", self.estimate_duration_str(chars))
+            self.queue_chapter_view_refresh("est")
         except Exception:
             pass
 
@@ -632,6 +687,254 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
             audio_basename = txt_basename + "_Audio"
 
         return os.path.join(parent_dir, audio_basename)
+
+    def _engine_changed(self, event=None, *, refresh_files=True):
+        if self.engine_var.get() == getattr(self, '_last_engine', 'Edge（需联网）'):
+            return
+        if self.is_generating or self.is_previewing or getattr(self, 'pronunciation_dialog', None) and self.pronunciation_dialog.window.winfo_exists():
+            self.engine_var.set(getattr(self, '_last_engine', 'Edge（需联网）'))
+            self.set_status('请先结束转换或试听，并关闭纠音窗口，再切换引擎。')
+            return
+        local = self.engine_var.get() == 'Qwen（本地）'
+        if local:
+            self._edge_voice = self.voice_var.get()
+            self.voice_var.set(self._qwen_voice)
+            self.refresh_voice_btn.grid_remove()
+            self.voice_combo.grid_remove()
+            self.qwen_picker.grid(row=1, column=1, sticky='ew', padx=(0, 8), pady=(0, 6))
+            self.set_status('Qwen 本地朗读。')
+        else:
+            self.voice_combo.configure(values=self.edge.voices)
+            self.voice_var.set(getattr(self, '_edge_voice', self.edge.voices[0]))
+            self.qwen_picker.grid_remove()
+            self.voice_combo.grid()
+            self.refresh_voice_btn.grid()
+            self.set_status('Edge 朗读需要联网。')
+        active, hidden = (self.qwen_sliders, self.edge_sliders) if local else (self.edge_sliders, self.qwen_sliders)
+        for show, hide in zip(active, hidden):
+            hide.grid_remove()
+            show.grid()
+        self._last_engine = self.engine_var.get()
+        if refresh_files:
+            self.save_voice_settings()
+        if refresh_files and self.txt_dir.get().strip():
+            self.load_file_list(self.txt_dir.get().strip(), preserve_selection=True)
+
+    def _choose_qwen_voice(self, name):
+        self.voice_var.set(name)
+        self._qwen_voice_changed()
+
+    def _qwen_voice_changed(self):
+        if self.engine_var.get() != 'Qwen（本地）' or self.voice_var.get() == self._qwen_voice:
+            return
+        if not self._can_manage_qwen_voice():
+            self.voice_var.set(self._qwen_voice)
+            return
+        if self.voice_var.get() == CREATE_QWEN_VOICE:
+            self.voice_var.set(self._qwen_voice)
+            self._open_voice_design()
+            return
+        self._save_qwen_audio_settings()
+        self._qwen_voice = self.voice_var.get()
+        self._load_qwen_audio_settings()
+        config = dict(self.config_mgr.get('qwen', {}))
+        config['base_voice'] = self._qwen_voice
+        self.config_mgr.set('qwen', config)
+        if self.txt_dir.get().strip():
+            self.load_file_list(self.txt_dir.get().strip(), preserve_selection=True)
+
+    def _can_manage_qwen_voice(self):
+        editor = getattr(self, 'pronunciation_dialog', None)
+        if self.is_generating or self.is_previewing or (editor is not None and editor.window.winfo_exists()):
+            self.set_status('请先结束转换或试听，并关闭纠音窗口，再操作音色。')
+            return False
+        return True
+
+    def _qwen_preset_id(self, reference):
+        return next((name for name, preset in QWEN_VOICES.items() if preset == reference), None)
+
+    def _qwen_defaults(self):
+        preset = self._qwen_preset_id(self._qwen_voices[self._qwen_voice])
+        return self._preset_audio_defaults(preset)
+
+    @staticmethod
+    def _preset_audio_defaults(preset):
+        return QWEN_AUDIO_DEFAULTS.get(preset, (1.0, 0.0, 0.0))
+
+    def _open_voice_design(self):
+        try:
+            self.qwen.check_design()
+        except RuntimeError as error:
+            messagebox.showerror('无法创建自定义旁白', str(error), parent=self.root)
+            return
+        from voice_design_dialog import VoiceDesignDialog
+        self.voice_design_dialog = VoiceDesignDialog(self.root, self.qwen, self._save_designed_voice)
+
+    def _save_designed_voice(self, name, description, sample, transcript):
+        reference = save_voice_reference(self.qwen_voice_dir, name, description, sample,
+                                         (*self._qwen_voices, CREATE_QWEN_VOICE), transcript=transcript)
+        self._qwen_voices[name] = reference
+        self.voice_var.set(name)
+        self._qwen_voice_changed()
+        self.set_status(f'已保存并选用「{name}」。')
+
+    def _edit_designed_voice(self, old_name):
+        if not self._can_manage_qwen_voice():
+            return
+        reference = self._qwen_voices[old_name]
+        preset = self._qwen_preset_id(reference)
+        try:
+            if preset:
+                reference = reference._replace(filename=str(self.qwen.reference_path(old_name).resolve()))
+                description = '使用清晰自然的普通话，以平稳语气朗读有声书旁白。'
+            else:
+                description = read_voice_description(reference)
+        except (OSError, ValueError, KeyError) as error:
+            messagebox.showerror('无法读取音色', str(error), parent=self.root)
+            return
+        from voice_design_dialog import VoiceDesignDialog
+        self.voice_design_dialog = VoiceDesignDialog(
+            self.root, self.qwen, lambda name, prompt, sample, transcript: self._update_designed_voice(old_name, name, prompt, sample, transcript),
+            name=old_name, description=description, reference=reference,
+            on_delete=lambda: self._delete_designed_voice(old_name),
+            can_delete=len(self._qwen_voices) > 1)
+
+    def _update_designed_voice(self, old_name, name, description, sample, transcript):
+        existing = set(self._qwen_voices) - {old_name}
+        reference = self._qwen_voices[old_name]
+        preset = self._qwen_preset_id(reference)
+        reserved = (*existing, CREATE_QWEN_VOICE)
+        if preset:
+            if not name or len(name) > 32 or not name.isprintable():
+                raise ValueError('请输入 1 到 32 个字符的音色名称。')
+            if name in reserved:
+                raise ValueError('这个音色名称已经存在，请换一个名称。')
+            if Path(sample) == self.qwen.reference_path(old_name).resolve():
+                self._qwen_presets[preset] = name
+            else:
+                reference = save_voice_reference(self.qwen_voice_dir, name, description, sample, reserved, transcript=transcript)
+                self._qwen_presets[preset] = None
+        else:
+            reference = update_voice_reference(reference, name, description, sample, reserved, transcript=transcript)
+        self._save_qwen_audio_settings()
+        config = dict(self.config_mgr.get('qwen', {}))
+        audio_settings = dict(config.get('audio_settings', {}))
+        old_settings = audio_settings.pop(old_name, self._preset_audio_defaults(preset))
+        audio_settings[name] = old_settings
+        config.update(base_voice=name, audio_settings=audio_settings, preset_names=dict(self._qwen_presets))
+        self.config_mgr.set('qwen', config)
+        del self._qwen_voices[old_name]
+        self._qwen_voices[name] = reference
+        self._qwen_voice = name
+        self.voice_var.set(name)
+        self._load_qwen_audio_settings()
+        if self.txt_dir.get().strip():
+            self.load_file_list(self.txt_dir.get().strip(), preserve_selection=True)
+        self.set_status(f'已更新「{name}」。')
+
+    def _delete_designed_voice(self, name):
+        if len(self._qwen_voices) <= 1 or not self._can_manage_qwen_voice():
+            return False
+        parent = self.voice_design_dialog.window
+        if not messagebox.askyesno('删除音色', f'从音色列表删除「{name}」？已导出的 MP3 会保留。',
+                                   default='no', parent=parent):
+            return False
+        reference = self._qwen_voices[name]
+        preset = self._qwen_preset_id(reference)
+        try:
+            if preset:
+                self._qwen_presets[preset] = None
+            else:
+                archive_voice_reference(reference)
+        except OSError as error:
+            messagebox.showerror('无法删除音色', str(error), parent=parent)
+            return False
+        self._save_qwen_audio_settings()
+        del self._qwen_voices[name]
+        config = dict(self.config_mgr.get('qwen', {}))
+        audio_settings = dict(config.get('audio_settings', {}))
+        audio_settings.pop(name, None)
+        if name == self._qwen_voice:
+            self._qwen_voice = next(iter(self._qwen_voices))
+            self.voice_var.set(self._qwen_voice)
+            self._load_qwen_audio_settings()
+        config.update(base_voice=self._qwen_voice, audio_settings=audio_settings, preset_names=dict(self._qwen_presets))
+        self.config_mgr.set('qwen', config)
+        if self.txt_dir.get().strip():
+            self.load_file_list(self.txt_dir.get().strip(), preserve_selection=True)
+        self.set_status(f'已删除「{name}」。')
+        return True
+
+    def _load_qwen_audio_settings(self):
+        defaults = self._qwen_defaults()
+        saved = self.config_mgr.get('qwen', {}).get('audio_settings', {}).get(self._qwen_voice, defaults)
+        if not isinstance(saved, (list, tuple)) or len(saved) != 3:
+            saved = defaults
+        for var, value, default, bounds in zip(self._qwen_audio_vars, saved, defaults,
+                                               QWEN_AUDIO_LIMITS):
+            var.set(value if isinstance(value, (int, float)) and bounds[0] <= value <= bounds[1] else default)
+
+    def _save_qwen_audio_settings(self):
+        config = dict(self.config_mgr.get('qwen', {}))
+        audio_settings = dict(config.get('audio_settings', {}))
+        audio_settings[self._qwen_voice] = [round(var.get(), 2) for var in self._qwen_audio_vars]
+        config['audio_settings'] = audio_settings
+        self.config_mgr.set('qwen', config)
+
+    def save_voice_settings(self):
+        engine = self.engine_var.get()
+        edge_voice = getattr(self, '_edge_voice', '') if engine == 'Qwen（本地）' else self.voice_var.get()
+        self.config_mgr.set('last_engine', engine)
+        self.config_mgr.set('edge', {
+            'voice_name': VOICE_MAPPING.get(edge_voice, DEFAULT_VOICE_NAME),
+            'speed': self.speed_var.get(), 'pitch': self.pitch_var.get(), 'volume': self.volume_var.get(),
+        })
+        self._save_qwen_audio_settings()
+        self.config_mgr.flush()
+
+    def apply_book_voice_profile(self, profile):
+        engine, _, identity, speed, pitch, tone = profile
+        if engine == 'Qwen':
+            voice = next((name for name, reference in self._qwen_voices.items()
+                          if reference.output_suffix == identity), None)
+        else:
+            voice = next((name for name in self.edge.voices
+                          if VOICE_MAPPING.get(name, name) == identity), None)
+        if voice is None or not self._can_manage_qwen_voice():
+            return False
+        if engine == 'Qwen':
+            self._save_qwen_audio_settings()
+            self._qwen_voice = voice
+            self.engine_var.set('Qwen（本地）')
+            self._engine_changed(refresh_files=False)
+            self.voice_var.set(voice)
+            for var, value in zip(self._qwen_audio_vars, (speed, pitch, tone)):
+                var.set(value)
+            config = dict(self.config_mgr.get('qwen', {}))
+            config['base_voice'] = voice
+            self.config_mgr.set('qwen', config)
+        else:
+            self.engine_var.set('Edge（需联网）')
+            self._engine_changed(refresh_files=False)
+            self.voice_var.set(voice)
+            self.speed_var.set(speed)
+            self.pitch_var.set(pitch)
+            self.volume_var.set(tone)
+        return True
+
+    def current_qwen_options(self):
+        if self.engine_var.get() != 'Qwen（本地）':
+            return None
+        speed, pitch, brightness = (round(var.get(), 2) for var in self._qwen_audio_vars)
+        return (self._qwen_voice, speed, pitch, brightness)
+
+    def synthesize_selected(self, text, voice, speed, pitch, volume, output_file, total_timeout=75, cancel_event=None, qwen_options=None):
+        if qwen_options is not None:
+            speaker, speed, pitch, brightness = qwen_options
+            return self.qwen.synthesize(text, output_file, cancel_event=cancel_event, voice=speaker,
+                                        speed=speed, pitch=pitch, brightness=brightness)
+        return self.edge.text_to_speech(text, voice, speed, pitch, volume, output_file,
+                                       total_timeout=total_timeout, cancel_event=cancel_event)
 
     @staticmethod
     def resolve_source_epub_dir(txt_dir: str, last_epub_path: str) -> str:
@@ -667,11 +970,16 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
 
     def refresh_voices(self):
         """刷新语音列表"""
+        if self.engine_var.get() == 'Qwen（本地）':
+            self.set_status('本地音色已就绪，无需联网刷新。')
+            return
         def task():
             self.set_status("正在刷新音色列表...")
             voices = self.edge.refresh_voices()
 
             def apply():
+                if self.engine_var.get() == 'Qwen（本地）':
+                    return
                 self.voice_combo.configure(values=voices)
                 if voices:
                     current = self.voice_var.get()
@@ -695,6 +1003,10 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
 
         if not initial:
             self.update_idletasks()
+            if self.merge_var.get() and not getattr(self, '_organized_audio_notice_shown', False):
+                from chapter_rebuild import ORGANIZED_AUDIO_NOTICE
+                messagebox.showinfo('纠音更新范围', ORGANIZED_AUDIO_NOTICE, parent=self.root)
+                self._organized_audio_notice_shown = True
 
     def update_idletasks(self):
         try:
@@ -728,21 +1040,26 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         def _apply():
             display_status = display_task_status(status_text)
             step_progress = display_task_progress(status_text)
-            if spinning:
-                self.spinner_active[iid] = {"base": display_status, "idx": 0}
-                if self.spinner_job is None:
-                    self.spinner_job = self.root.after(120, self._spinner_tick)
-            else:
-                if iid in self.spinner_active:
-                    del self.spinner_active[iid]
-                self.files_tree.set(iid, "status", display_status)
+            if self.files_tree.exists(iid):
+                previous_status = self.files_tree.set(iid, "status")
+                if spinning:
+                    self.spinner_active[iid] = {"base": display_status, "idx": 0}
+                    if self.spinner_job is None:
+                        self.spinner_job = self.root.after(120, self._spinner_tick)
+                else:
+                    self.spinner_active.pop(iid, None)
+                label = "已生成" if display_status == "✅ 已完成" else display_status
+                if chapter_status_group(label) != chapter_status_group(previous_status):
+                    self.queue_chapter_view_refresh("status")
+                self.files_tree.set(iid, "status", label)
 
-            if step_progress:
-                self.files_tree.set(iid, "progress", step_progress)
-            elif display_status in {"✅ 已完成", "↪ 已跳过"}:
-                self.files_tree.set(iid, "progress", "100%")
-            elif display_status in {"等待处理", "❌ 生成失败", "■ 已停止"}:
-                self.files_tree.set(iid, "progress", "—")
+                if display_status in {"✅ 已完成", "↪ 已跳过"}:
+                    step_progress = "100%"
+                elif display_status in {"等待处理", "❌ 生成失败", "■ 已停止"}:
+                    step_progress = "—"
+                if step_progress and self.files_tree.set(iid, "progress") != step_progress:
+                    self.files_tree.set(iid, "progress", step_progress)
+                    self.queue_chapter_view_refresh("progress")
 
             if iid in getattr(self, "task_files", []):
                 self.task_statuses[iid] = status_text
@@ -780,21 +1097,109 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         else:
             messagebox.showerror("失败原因", msg)
 
+    def open_pronunciation_manager(self):
+        if self.is_generating:
+            messagebox.showinfo("正在转换", "请等本轮转换完成后管理词库。")
+            return
+        existing = getattr(self, "pronunciation_dialog", None)
+        if existing is not None and existing.window.winfo_exists():
+            if book_key(existing.directory) == book_key(self.txt_dir.get()):
+                preflight = getattr(self, 'pronunciation_preflight', None)
+                if preflight is not None:
+                    preflight.update_editor(existing)
+                existing.window.lift()
+                return existing
+            existing.close()
+            if existing.window.winfo_exists():
+                return  # 保留尚在试听或用户选择继续编辑的旧书内容。
+        try:
+            from pronunciation_dialog import PronunciationDialog
+            self.pronunciation_dialog = PronunciationDialog(self, self.pronunciation_store)
+            return self.pronunciation_dialog
+        except (OSError, ValueError) as error:
+            messagebox.showerror("无法打开朗读纠音", str(error))
+
+    def review_pending_audio(self, source=None, editor=None):
+        """首页和纠音窗口共用同一份章节更新清单。"""
+        if self.is_generating or self.is_importing_epub:
+            return
+        directory, out_dir = self.txt_dir.get().strip(), self.get_audio_output_dir()
+        if not directory or not out_dir:
+            return
+        if editor is None:
+            existing = getattr(self, 'pronunciation_dialog', None)
+            if (existing is not None and existing.window.winfo_exists()
+                    and book_key(existing.directory) == book_key(directory)):
+                existing.open_pending_audio(source=source)
+                return
+
+        from chapter_rebuild import build_rebuild_plan, RebuildChaptersDialog
+        from pronunciation_workflow import pending_audio_targets
+        status = editor.status.set if editor is not None else self.set_status
+        parent = editor.window if editor is not None else self.root
+        try:
+            rules = resolve_rules(self.pronunciation_store.load(), '', directory)
+            pending = self.audio_update_store.refresh_targets(directory, out_dir, rules)
+            self.refresh_home_audio_updates()
+            if editor is not None:
+                editor.pending_chapters = pending
+                editor.update_audio_summary()
+            if not pending:
+                status('当前没有待更新的纠音变动。')
+                return
+            settings = (self.voice_var.get(), self.speed_var.get(), self.pitch_var.get(), self.volume_var.get())
+            plan = build_rebuild_plan(directory, out_dir, pending_audio_targets(pending), rules, settings,
+                                      from_changes=True, qwen_options=self.current_qwen_options())
+            dialog = RebuildChaptersDialog(parent, plan, self, focus_source=source)
+            if dialog.location_result:
+                target_editor = editor if editor is not None else self.open_pronunciation_manager()
+                if target_editor is not None:
+                    target_editor.locate_audio_change(dialog.location_result)
+            elif dialog.result and self.start_generation(rebuild_plan=dialog.result) and editor is not None:
+                editor.close()
+        except (OSError, ValueError) as error:
+            status('无法准备音频更新：' + str(error))
+
     def preview_audio(self):
         """试听音频"""
         if self.is_previewing:
-            self.set_status("试听正在生成中，请稍候...")
+            self.preview_cancel_event.set()
+            self.set_status("正在停止试听…")
             return
 
         voice_name = self.voice_var.get()
         speed = self.speed_var.get()
         pitch = self.pitch_var.get()
         volume = self.volume_var.get()
-        text = f"你好，我是你的有声书助手，现在是{voice_name}为您朗读。"
+        try:
+            qwen_options = self.current_qwen_options()
+        except ValueError as error:
+            messagebox.showerror('语气设置', str(error))
+            return
+        text = ("她在窗边坐了一会儿，听着雨点落在屋檐上。" if qwen_options is not None else
+                f"你好，我是你的有声书助手，现在是{voice_name}为您朗读。")
 
+        try:
+            directory = self.txt_dir.get()
+            voice_code = VOICE_MAPPING.get(voice_name, voice_name)
+            rules = resolve_rules(self.pronunciation_store.load(), voice_code, directory)
+            selected = self.get_selected_files() if qwen_options is not None else []
+            if selected:
+                source = selected[0]
+                raw = (Path(directory) / source).read_text(encoding='utf-8-sig')
+                text = qwen_chapter_excerpt(prepare_reading_text(raw, voice_code, True, rules, source=source))
+                if not text:
+                    raise ValueError('第一章勾选的文本没有可试听的正文。')
+            else:
+                text = prepare_reading_text(text, voice_code, True, rules)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("无法准备试听", str(error))
+            return
         self.is_previewing = True
-        self.preview_btn.configure(state="disabled")
-        self.set_status("正在生成试听音频...")
+        cancel = self.preview_cancel_event
+        cancel.clear()
+        self.preview_btn.configure(text="◼︎ 停止试听")
+        self.set_status(f'正在试听《{Path(source).stem}》开头…' if selected else '正在生成试听音频...')
 
         def worker():
             tmp_file = None
@@ -806,53 +1211,72 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
                 max_attempts = 3
 
                 for attempt in range(1, max_attempts + 1):
+                    if cancel.is_set():
+                        raise TTSRequestStopped()
                     try:
                         if os.path.exists(tmp_file):
                             os.remove(tmp_file)
 
-                        self.edge.text_to_speech(
+                        self.synthesize_selected(
                             text=text,
                             voice=voice_name,
                             speed=speed,
                             pitch=pitch,
                             volume=volume,
-                            output_file=tmp_file
+                            output_file=tmp_file,
+                            qwen_options=qwen_options,
+                            cancel_event=cancel,
                         )
 
                         if os.path.exists(tmp_file) and os.path.getsize(tmp_file) > 0:
                             last_error = None
                             break
                         raise RuntimeError("语音服务未生成有效音频文件")
+                    except TTSRequestStopped:
+                        raise
                     except Exception as e:
+                        if cancel.is_set():
+                            raise TTSRequestStopped() from e
                         last_error = e
                         if attempt < max_attempts:
                             self.set_status(
                                 f"试听暂时失败，正在自动重试（{attempt + 1}/{max_attempts}）..."
                             )
-                            time.sleep(0.6 * attempt)
+                            if cancel.wait(0.6 * attempt):
+                                raise TTSRequestStopped() from e
 
                 if last_error is not None:
                     raise last_error
 
+                if cancel.is_set():
+                    raise TTSRequestStopped()
                 self.set_status("试听文件生成成功，开始播放...")
-
-                if platform.system() == "Darwin":
-                    subprocess.run(["afplay", tmp_file], check=True, capture_output=True)
-                elif platform.system() == "Windows":
-                    proc = subprocess.Popen(
-                        ["start", "/wait", tmp_file],
-                        shell=True,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE
-                    )
-                    proc.wait()
-                else:
-                    subprocess.run(["xdg-open", tmp_file], check=True)
+                command = (["afplay", tmp_file] if platform.system() == "Darwin" else
+                           ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error", tmp_file])
+                proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    while proc.poll() is None:
+                        if cancel.wait(0.05):
+                            raise TTSRequestStopped()
+                    if cancel.is_set():
+                        raise TTSRequestStopped()
+                    if proc.returncode:
+                        raise subprocess.CalledProcessError(proc.returncode, command)
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=1)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
 
                 self.set_status("试听播放完成。")
 
+            except TTSRequestStopped:
+                self.set_status("已停止试听。")
             except FileNotFoundError:
-                self.set_status("播放失败: 系统命令未找到（macOS 需 afplay）")
+                self.set_status("播放失败：未找到播放器（macOS 使用 afplay，其他系统使用 ffplay）。")
             except subprocess.CalledProcessError as e:
                 self.set_status(f"播放命令失败: {e}")
             except Exception as e:
@@ -874,14 +1298,13 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
 
                 def finish_preview():
                     self.is_previewing = False
-                    self.preview_btn.configure(state="normal")
+                    self.preview_btn.configure(text="▶︎ 开始试听")
 
                 try:
                     self.root.after(0, finish_preview)
                 except Exception:
                     pass
 
-        import threading
         threading.Thread(target=worker, daemon=True).start()
 
     @staticmethod
@@ -895,7 +1318,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
                 "语音服务本次没有返回音频，程序已自动重试 3 次。\n\n"
                 "你可以这样处理：\n"
                 "1. 点击「刷新列表」后重新选择音色；\n"
-                "2. 保持语速、音调和音量为默认值再试听；\n"
+                "2. 保持语速、音高和音量为默认值再试听；\n"
                 "3. 如果仍然失败，等待几分钟后再试。\n\n"
                 f"技术信息：{technical_message}"
             )
@@ -905,6 +1328,138 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
             "请检查网络，或点击「刷新列表」后换一个音色再试。\n\n"
             f"技术信息：{technical_message}"
         )
+
+    def show_chapter_audio_menu(self, event):
+        filename = self.files_tree.identify_row(event.y)
+        if self.files_tree.identify_region(event.x, event.y) not in ('tree', 'cell') or not filename:
+            return
+        self.files_tree.selection_set(filename)
+        directory = self.txt_dir.get().strip()
+        out_dir = self.get_audio_output_dir()
+        menu = self.chapter_audio_menu
+        menu.delete(0, 'end')
+        menu.add_command(label='播放最新纠音版', command=lambda: self.open_chapter_correction(filename, directory, out_dir))
+        menu.add_command(label='在文件夹中显示最新纠音版',
+                         command=lambda: self.open_chapter_correction(filename, directory, out_dir, reveal=True))
+        folder = Path(out_dir) / '纠音备份'
+        if out_dir and folder.is_dir() and not folder.is_symlink():
+            menu.add_separator()
+            menu.add_command(label='打开纠音备份目录', command=lambda: self._open_directory_path(str(folder)))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return 'break'
+
+    def open_chapter_correction(self, filename, directory, out_dir, *, reveal=False):
+        try:
+            audio = self.audio_update_store.latest_correction_audio(directory, out_dir, filename)
+            if audio is None:
+                messagebox.showinfo('最新纠音版', '这章暂时没有可核实的纠音版音频。', parent=self.root)
+                return
+            system = platform.system()
+            if system == 'Darwin':
+                command = ['open', '-R', str(audio)] if reveal else ['open', str(audio)]
+                subprocess.run(command, check=True)
+            elif system == 'Windows':
+                if reveal:
+                    subprocess.Popen(['explorer', '/select,' + str(audio)])
+                else:
+                    os.startfile(str(audio))
+            else:
+                subprocess.run(['xdg-open', str(audio.parent if reveal else audio)], check=True)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            messagebox.showwarning('无法打开纠音版', str(error), parent=self.root)
+
+    def manage_resume_cache(self):
+        """Show the current book's cached audio and offer to remove obsolete batches."""
+        if self.is_generating or self.is_importing_epub:
+            return
+        selected_dir = self.txt_dir.get().strip()
+        source_dir = Path(selected_dir)
+        if not selected_dir or not source_dir.is_dir():
+            return
+        cache_root = Path(self.get_audio_output_dir()) / CACHE_NAME
+        title = '本书的续跑缓存'
+        if not os.path.lexists(cache_root):
+            messagebox.showinfo(title, '这本书没有续跑缓存。', parent=self.root)
+            return
+
+        from pronunciation_store import text_hash
+
+        reading_hashes = {}
+        assets_by_voice = {}
+        voice_names = {reference.output_suffix: name for name, reference in self._qwen_voices.items()}
+        try:
+            rules = resolve_rules(self.pronunciation_store.load(), '', source_dir)
+        except (OSError, ValueError):
+            rules = None
+
+        def is_obsolete(details):
+            filename = details.get('source')
+            reading_hash = details.get('reading_hash')
+            identity = details.get('voice')
+            saved_assets = details.get('assets_hash')
+            if (not isinstance(filename, str) or Path(filename).name != filename
+                    or not filename.lower().endswith('.txt')
+                    or not isinstance(reading_hash, str) or len(reading_hash) != 64
+                    or not isinstance(identity, str) or not isinstance(saved_assets, str)
+                    or len(saved_assets) != 64):
+                return None
+            path = source_dir / filename
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return None
+            if identity not in voice_names:
+                return True
+            if identity not in assets_by_voice:
+                try:
+                    assets_by_voice[identity] = asset_hash(self._qwen_cache_assets(voice_names[identity]))
+                except OSError:
+                    assets_by_voice[identity] = None
+            assets = assets_by_voice[identity]
+            if assets is not None and assets != saved_assets:
+                return True
+            if rules is None or path.is_symlink():
+                return None
+            if filename not in reading_hashes:
+                try:
+                    raw = path.read_text(encoding='utf-8', errors='ignore').removeprefix('\ufeff')
+                    reading = prepare_reading_text(raw, '', True, rules, source=filename)
+                    reading_hashes[filename] = text_hash(reading.strip())
+                except (OSError, ValueError):
+                    reading_hashes[filename] = None
+            current = reading_hashes[filename]
+            if current is None or assets is None:
+                return None
+            return current != reading_hash
+
+        def size_text(count):
+            return f'{count / 1024**2:.1f} MB' if count >= 1024**2 else f'{count / 1024:.1f} KB'
+
+        try:
+            with cache_lock(cache_root):
+                disposable, total, unknown = scan_cache(cache_root, is_obsolete)
+                obsolete = sum(size for _, size in disposable.values())
+                message = f'缓存音频占用 {size_text(total)}。'
+                if unknown:
+                    message += f'\n其中 {size_text(unknown)} 缺少可核实的续跑记录，将保留。'
+                if not disposable:
+                    messagebox.showinfo(title, message + '\n当前没有可确认失效的缓存。', parent=self.root)
+                    return
+                message += f'\n\n清理 {len(disposable)} 组失效缓存，可释放 {size_text(obsolete)}。'
+                if not messagebox.askokcancel(title, message, default='cancel', parent=self.root):
+                    return
+                for folder, (files, _) in disposable.items():
+                    for path in files:
+                        path.unlink()
+                    folder.rmdir()
+                self.set_status(f'已清理本书的失效续跑缓存，释放 {size_text(obsolete)}。')
+        except OSError as error:
+            messagebox.showwarning('续跑缓存', str(error), parent=self.root)
 
     def open_output_dir(self):
         """打开输出音频目录"""
@@ -1057,8 +1612,17 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
 
     def _close_app(self):
         """保存配置并关闭窗口；只在后台任务已退出后调用。"""
+        if self.voice_design_dialog is not None and self.voice_design_dialog.window.winfo_exists():
+            self.voice_design_dialog.close()
+            self.root.after(100, self._close_app)
+            return
+        if self.is_previewing:
+            self.preview_cancel_event.set()
+            self.root.after(50, self._close_app)
+            return
         self.stop_flag = True
         self.tts_cancel_event.set()
+        self.pronunciation_preflight.clear()
 
         if self.elapsed_timer_job is not None:
             try:
@@ -1074,13 +1638,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
                 pass
             self.dir_watch_job = None
 
-        edge_voice_name = VOICE_MAPPING.get(self.voice_var.get(), DEFAULT_VOICE_NAME)
-        self.config_mgr.set("edge", {
-            "voice_name": edge_voice_name,
-            "speed": self.speed_var.get(),
-            "pitch": self.pitch_var.get(),
-            "volume": self.volume_var.get()
-        })
+        self.save_voice_settings()
         self.config_mgr.set("last_txt_dir", self.txt_dir.get())
         self.config_mgr.set("merge_audio", self.merge_var.get())
         self.config_mgr.set("target_duration", self.target_duration_var.get())

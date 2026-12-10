@@ -4,18 +4,269 @@
 """
 
 import os
+import hashlib
+import json
+import logging
 import re
 import shutil
 import subprocess
 import tempfile
-import time
+import wave
+from pathlib import Path
+from time import perf_counter
 from typing import Dict, List, Tuple, Optional
+from uuid import uuid4
 
 from pydub import AudioSegment
 
 from models import TTSResult
 
 from models import sanitize_filename
+from qwen_resume_cache import write_manifest
+
+
+_CN_DIGITS = "零一二三四五六七八九"
+_CN_SMALL_UNITS = ("", "十", "百", "千")
+_CN_SECTION_UNITS = ("", "万", "亿", "万亿")
+_NUMBER_GROUPING_SEPARATOR_RE = re.compile(r"[,，\u00a0\u202f\u2009 ]+")
+
+
+def _collapse_grouped_arabic_numbers(text: str) -> str:
+    """移除明确的千位分隔符，例如 ``25 000``、``1,000``、``1 000``。"""
+    grouped_number = re.compile(
+        r"(?<![\d.])(\d{1,3}(?:(?:[,，\u00a0\u202f\u2009 ]+)\d{3})+)(?!\d)"
+    )
+    return grouped_number.sub(
+        lambda match: _NUMBER_GROUPING_SEPARATOR_RE.sub("", match.group(1)),
+        text,
+    )
+
+
+def _section_to_chinese(value: int, use_liang: bool = True) -> str:
+    """把 0~9999 转成中文数量读法；只在百/千位使用“两”。"""
+    if value == 0:
+        return ""
+
+    result: List[str] = []
+    zero_pending = False
+    for position in range(3, -1, -1):
+        divisor = 10 ** position
+        digit = value // divisor % 10
+        if digit == 0:
+            if result:
+                zero_pending = True
+            continue
+
+        if zero_pending:
+            result.append("零")
+            zero_pending = False
+
+        digit_text = "两" if use_liang and digit == 2 and position >= 2 else _CN_DIGITS[digit]
+        result.append(digit_text + _CN_SMALL_UNITS[position])
+
+    return "".join(result)
+
+
+def _integer_to_chinese(value: int, use_liang: bool = True) -> str:
+    """把常见非负整数转成中文数量读法，超大数字保守地逐位读取。"""
+    if value == 0:
+        return "零"
+    if value < 0:
+        return "负" + _integer_to_chinese(abs(value), use_liang=use_liang)
+
+    sections: List[int] = []
+    remaining = value
+    while remaining:
+        sections.append(remaining % 10000)
+        remaining //= 10000
+
+    if len(sections) > len(_CN_SECTION_UNITS):
+        return "".join(_CN_DIGITS[int(ch)] for ch in str(value))
+
+    result: List[str] = []
+    zero_between = False
+    for section_index in range(len(sections) - 1, -1, -1):
+        section = sections[section_index]
+        if section == 0:
+            if result:
+                zero_between = True
+            continue
+
+        if result and (zero_between or section < 1000):
+            result.append("零")
+
+        if use_liang and section == 2 and section_index > 0:
+            section_text = "两"
+        else:
+            section_text = _section_to_chinese(section, use_liang=use_liang)
+        result.append(section_text + _CN_SECTION_UNITS[section_index])
+        zero_between = False
+
+    text = "".join(result)
+    if text.startswith("一十"):
+        text = text[1:]
+    return text
+
+
+def _number_token_to_chinese(token: str, use_liang: bool = True) -> str:
+    """转换整数或小数；小数点后的数字始终逐位读取。"""
+    clean = (token or "").strip()
+    if "." in clean:
+        integer_part, decimal_part = clean.split(".", 1)
+        integer_text = _integer_to_chinese(int(integer_part or "0"), use_liang=use_liang)
+        decimal_text = "".join(_CN_DIGITS[int(ch)] for ch in decimal_part)
+        return f"{integer_text}点{decimal_text}"
+    return _integer_to_chinese(int(clean), use_liang=use_liang)
+
+
+def normalize_chinese_numbers_for_tts(text: str) -> str:
+    """
+    对送入 TTS 的文本做保守的中文数字语境规范化。
+
+    这里只处理语义较明确的年份、日期、时长、百分比、章节序号、
+    常见数量单位和独立小数。普通编号、ISBN、版本号等保持原文，
+    避免为了朗读自然度改坏原始含义。TXT 文件本身不会被修改。
+    """
+    if not text:
+        return text or ""
+
+    # 电子书常用空格、窄空格或逗号分隔千位。必须先还原完整数字，
+    # 否则后续规则会把“1 000倍”误当成“1”和“000倍”分别朗读。
+    normalized = _collapse_grouped_arabic_numbers(text)
+
+    def replace_year_distance(match: re.Match) -> str:
+        # “公元2000年前”表示公元 2000 年以前，不是距今两千年前。
+        prefix = normalized[max(0, match.start() - 2):match.start()]
+        if prefix in {"公元", "西元"}:
+            return match.group(0)
+        amount = _number_token_to_chinese(match.group(1), use_liang=True)
+        return f"{amount}年{match.group(2)}"
+
+    normalized = re.sub(r"(?<!\d)(\d{1,12})\s*年([前后])", replace_year_distance, normalized)
+
+    # 明确描述时间长度的上下文使用数量读法，例如“距今已有两千年”。
+    duration_prefixes = "距今已有|距今约有|距今大约|历时|持续|长达|已有|经过|相隔"
+    normalized = re.sub(
+        rf"({duration_prefixes})(\d{{1,12}})\s*年",
+        lambda m: m.group(1) + _number_token_to_chinese(m.group(2), use_liang=True) + "年",
+        normalized,
+    )
+
+    # 四位公历年份按数字逐位读，例如 2000 年读“二零零零年”。
+    normalized = re.sub(
+        r"(?<!\d)(\d{4})年",
+        lambda m: "".join(_CN_DIGITS[int(ch)] for ch in m.group(1)) + "年",
+        normalized,
+    )
+
+    # 月日属于数量读法，年份已经在上一步处理。
+    normalized = re.sub(
+        r"(?<!\d)(\d{1,2})月(\d{1,2})(日|号)",
+        lambda m: (
+            _number_token_to_chinese(m.group(1), use_liang=False)
+            + "月"
+            + _number_token_to_chinese(m.group(2), use_liang=False)
+            + m.group(3)
+        ),
+        normalized,
+    )
+
+    normalized = re.sub(
+        r"(?<![\d.])(\d+(?:\.\d+)?)\s*[%％]",
+        lambda m: "百分之" + _number_token_to_chinese(m.group(1), use_liang=False),
+        normalized,
+    )
+
+    normalized = re.sub(
+        r"第(\d{1,12})(章|节|回|卷|篇|部)",
+        lambda m: "第" + _number_token_to_chinese(m.group(1), use_liang=False) + m.group(2),
+        normalized,
+    )
+
+    # “20世纪”表示序数概念，应读“二十世纪”，不能使用数量词“两”。
+    normalized = re.sub(
+        r"(?<!\d)(\d{1,3})世纪",
+        lambda m: _number_token_to_chinese(m.group(1), use_liang=False) + "世纪",
+        normalized,
+    )
+
+    quantity_units = (
+        "万亿元|亿元|万元|小时|分钟|年|公里|千米|厘米|毫米|公斤|千克|"
+        "道尔顿|人民币|美元|参数|词元|个人|小时|分钟|公里|千米|厘米|毫米|公斤|千克|"
+        "本|章|节|部|卷|篇|回|页|次|岁|天|秒|米|克|吨|元|人|个|倍|字|词|块|名|场|组|台|件|份"
+    )
+
+    # 中文数量级加货币单位的范围，例如“10万~20万美元”。
+    normalized = re.sub(
+        r"(?<![A-Za-z0-9_.-])(\d+)(万|亿)\s*[~～]\s*(\d+)(万|亿)(美元|元|人民币)",
+        lambda m: (
+            _number_token_to_chinese(m.group(1), use_liang=True)
+            + m.group(2)
+            + "到"
+            + _number_token_to_chinese(m.group(3), use_liang=True)
+            + m.group(4)
+            + m.group(5)
+        ),
+        normalized,
+    )
+
+    # 数值范围共用同一个单位，例如“1 000~1 200倍”读“一千到一千两百倍”。
+    normalized = re.sub(
+        rf"(?<![A-Za-z0-9_.-])(\d+(?:\.\d+)?)\s*[~～]\s*(\d+(?:\.\d+)?)\s*({quantity_units})",
+        lambda m: (
+            _number_token_to_chinese(m.group(1), use_liang=True)
+            + "到"
+            + _number_token_to_chinese(m.group(2), use_liang=True)
+            + m.group(3)
+        ),
+        normalized,
+    )
+
+    # “2800亿”“560万亿”等带中文数量级的表达使用数量读法。
+    normalized = re.sub(
+        r"(?<![A-Za-z0-9_.-])(\d+(?:\.\d+)?)\s*(万亿|亿|万)",
+        lambda m: _number_token_to_chinese(m.group(1), use_liang=True) + m.group(2),
+        normalized,
+    )
+
+    normalized = re.sub(
+        rf"(?<![A-Za-z0-9_.-])(\d+(?:\.\d+)?)\s*({quantity_units})",
+        lambda m: _number_token_to_chinese(m.group(1), use_liang=True) + m.group(2),
+        normalized,
+    )
+
+    # 比例号与分数在图书正文中语义明确；普通冒号仍保留，避免影响时间。
+    normalized = re.sub(
+        r"(?<![A-Za-z0-9_.-])(\d+)\s*∶\s*(\d+)(?![A-Za-z0-9_.-])",
+        lambda m: _number_token_to_chinese(m.group(1), use_liang=False)
+        + "比"
+        + _number_token_to_chinese(m.group(2), use_liang=False),
+        normalized,
+    )
+    normalized = re.sub(
+        r"(?<![A-Za-z0-9_.-])(\d{1,3})\s*/\s*(\d{1,3})(?![A-Za-z0-9_.-])",
+        lambda m: (
+            "百分之" + _number_token_to_chinese(m.group(1), use_liang=False)
+            if m.group(2) == "100"
+            else _number_token_to_chinese(m.group(2), use_liang=False)
+            + "分之"
+            + _number_token_to_chinese(m.group(1), use_liang=False)
+        ),
+        normalized,
+    )
+
+    # 独立小数可安全读成“点”；版本号 V2.1 和多段 IP 地址不会命中。
+    normalized = re.sub(
+        r"(?<![A-Za-z0-9_.])(\d+)\.(\d+)(?![A-Za-z0-9_.])",
+        lambda m: (
+            _number_token_to_chinese(m.group(1), use_liang=True)
+            + "点"
+            + "".join(_CN_DIGITS[int(ch)] for ch in m.group(2))
+        ),
+        normalized,
+    )
+
+    return normalized
 
 
 def _parse_num_and_title(stem: str) -> Tuple[Optional[int], str]:
@@ -151,6 +402,41 @@ def find_existing_outputs_for_txt(out_dir: str, txt_filename: str) -> List[str]:
     return found
 
 
+def prepare_reading_text(text: str, voice: str, enabled: bool = True, rules=None, source='') -> str:
+    """完整正文先规范数字再纠音；在所有时长切分、TTS 分段前调用。"""
+    from pronunciation_check import correct_verified_pronunciations
+    from text_cleanup import remove_promotional_content
+    normalized = normalize_chinese_numbers_for_tts(remove_promotional_content(text))
+    if rules is not None:
+        from pronunciation_store import apply_rules, text_hash
+        if enabled and source:
+            raw_hash, prepared_hash = text_hash(text), text_hash(normalized)
+            current_positions = {
+                (rule['book'], rule['term'], rule.get('sample', ''), rule['replacement'],
+                 bool(rule.get('use_original')))
+                for rule in rules
+                if rule['enabled'] and (pos := rule.get('occurrence')) and pos['source'] == source
+                and pos['raw_hash'] == raw_hash and pos['prepared_hash'] == prepared_hash
+                and rule.get('sample', '').count(rule['term']) == 1
+                and text.count(rule.get('sample', '')) == 1
+                and text.index(rule.get('sample', '')) + rule.get('sample', '').index(rule['term']) == pos['raw_offset']
+            }
+            applicable = []
+            for rule in rules:
+                position = rule.get('occurrence')
+                if rule['enabled'] and position and position['source'] == source:
+                    if position['raw_hash'] != raw_hash or position['prepared_hash'] != prepared_hash:
+                        key = (rule['book'], rule['term'], rule.get('sample', ''), rule['replacement'],
+                               bool(rule.get('use_original')))
+                        if key in current_positions:
+                            continue
+                        raise ValueError(f'“{rule["term"]}”的仅此处位置已失效，请重新定位或停用旧词条。')
+                applicable.append(rule)
+            rules = applicable
+        return apply_rules(normalized, rules, source, text_hash(normalized)) if enabled else normalized
+    return correct_verified_pronunciations(normalized, voice, enabled)
+
+
 # ====== 【函数1】文本预处理：更自然的断句/按标题拆分 ======
 def preprocess_text(text: str, max_length: int = 500) -> List[str]:
     """
@@ -166,6 +452,7 @@ def preprocess_text(text: str, max_length: int = 500) -> List[str]:
 
     t = text.replace("\r\n", "\n").replace("\r", "\n")
     t = re.sub(r"\n{3,}", "\n\n", t).strip()
+    t = normalize_chinese_numbers_for_tts(t)
 
     heading_re = re.compile(
         r"^(第[0-9一二三四五六七八九十百千万零〇两]+[章节回卷篇部].{0,30}|Chapter\s+\d+.*|CHAPTER\s+\d+.*)$",
@@ -363,6 +650,29 @@ def embed_cover_art(mp3_path: str, cover_path: str) -> bool:
 
 
 # ====== 【函数2】音频处理核心函数 ======
+def _encode_wav_segments(segments, output_path, workdir):
+    """Join PCM without loading the whole chapter into memory."""
+    with tempfile.TemporaryDirectory(prefix='.pcm-stage-', dir=workdir) as folder:
+        combined_path = os.path.join(folder, 'chapter.wav')
+        if not segments:
+            raise ValueError('没有可导出的语音分段。')
+        with wave.open(os.fspath(segments[0]), 'rb') as first:
+            expected = (first.getnchannels(), first.getsampwidth(), first.getframerate())
+        with wave.open(combined_path, 'wb') as combined:
+            combined.setnchannels(expected[0])
+            combined.setsampwidth(expected[1])
+            combined.setframerate(expected[2])
+            for path in segments:
+                with wave.open(os.fspath(path), 'rb') as segment:
+                    params = (segment.getnchannels(), segment.getsampwidth(), segment.getframerate())
+                    if params != expected or not segment.getnframes():
+                        raise ValueError('音频分段为空或格式不一致。')
+                    while data := segment.readframes(65536):
+                        combined.writeframesraw(data)
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', combined_path,
+                        '-c:a', 'libmp3lame', '-b:a', '96k', output_path], check=True)
+
+
 def _process_audio_chunk(
     text,
     out_dir,
@@ -384,6 +694,13 @@ def _process_audio_chunk(
     cover_path: Optional[str] = None,
     book_metadata: Optional[Dict[str, str]] = None,
     track_number: Optional[int] = None,
+    split_text=preprocess_text,
+    inter_chunk_pause_ms=800,
+    resume_dir=None,
+    resume_identity=None,
+    resume_completed=None,
+    segment_format='mp3',
+    log_export_time=None,
 ):
     """
     处理一个音频块（包含文本合成和音频合并）
@@ -406,8 +723,24 @@ def _process_audio_chunk(
                 set_file_status(name, "已存在(跳过)", spinning=False)
         return TTSResult.SUCCESS
 
-    paras = preprocess_text(text)
+    paras = split_text(text)
     total_paras = max(1, len(paras))
+    cache_dir = None
+    if resume_dir is not None:
+        key = hashlib.sha256(json.dumps(
+            [1, os.path.basename(opath), resume_identity, paras, segment_format], ensure_ascii=False
+        ).encode('utf-8')).hexdigest()
+        candidate = os.path.join(resume_dir, key)
+        try:
+            if os.path.islink(resume_dir) or os.path.islink(candidate):
+                raise OSError('缓存目录是链接')
+            os.makedirs(candidate, exist_ok=True)
+            cache_dir = candidate
+            if len(file_list) == 1:
+                write_manifest(Path(candidate), file_list[0],
+                               hashlib.sha256(text.encode('utf-8')).hexdigest(), resume_identity)
+        except OSError as error:
+            logging.getLogger(__name__).warning('Cannot open audio resume cache: %s', error)
 
     leader = file_list[0]
     for idx, name in enumerate(file_list):
@@ -418,6 +751,7 @@ def _process_audio_chunk(
         set_file_progress(name, 0.0)
 
     tempfiles: List[str] = []
+    disposable: List[str] = []
     ok = True
 
     for j, p in enumerate(paras, 1):
@@ -427,7 +761,22 @@ def _process_audio_chunk(
                 set_file_status(name, "已中断", spinning=False)
             break
 
-        tfile = os.path.join(out_dir, f"__tmp_{os.getpid()}_{int(time.time()*1000)}_{j}.mp3")
+        cached = os.path.join(cache_dir, f'{j}.{segment_format}') if cache_dir else None
+        if cached and not os.path.islink(cached) and os.path.isfile(cached):
+            ffmpeg = shutil.which('ffmpeg')
+            try:
+                valid = ffmpeg and subprocess.run(
+                    [ffmpeg, '-v', 'error', '-xerror', '-i', cached, '-f', 'null', '-'],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                valid = False
+            if valid:
+                tempfiles.append(cached)
+                set_file_status(leader, f'继续合成：已复用第 {j}/{total_paras} 段', spinning=True)
+                set_file_progress(leader, j / total_paras * 100.0)
+                continue
+
+        tfile = os.path.join(out_dir, f"__tmp_{uuid4().hex}_{j}.{segment_format}")
         bn = os.path.basename(tfile)
 
         set_file_status(leader, f"合成中 {bn} ({j}/{total_paras})", spinning=True)
@@ -455,6 +804,14 @@ def _process_audio_chunk(
                 set_file_status(name, "失败：合并中断", spinning=False)
             break
 
+        if cached and os.path.isfile(tfile) and os.path.getsize(tfile):
+            try:
+                os.replace(tfile, cached)
+                tfile = cached
+            except OSError as error:
+                logging.getLogger(__name__).warning('Cannot save audio resume segment: %s', error)
+        if tfile != cached:
+            disposable.append(tfile)
         tempfiles.append(tfile)
         percent = j / total_paras * 100.0
         for name in file_list:
@@ -464,26 +821,38 @@ def _process_audio_chunk(
         for name in file_list:
             set_file_status(name, f"合并音频（{len(tempfiles)} 段）", spinning=(name == leader))
 
+        staged_path = None
         try:
             dur_str = None
 
-            if len(tempfiles) == 1:
-                shutil.move(tempfiles[0], opath)
-                dur_str = get_mp3_duration_str(opath)
+            with tempfile.NamedTemporaryFile(prefix='.audio-stage-', suffix='.mp3', dir=out_dir, delete=False) as stage:
+                staged_path = stage.name
+
+            if segment_format == 'wav':
+                set_file_status(leader, '导出 MP3...', spinning=True)
+                export_started = perf_counter()
+                _encode_wav_segments(tempfiles, staged_path, out_dir)
+                if log_export_time:
+                    log_export_time(leader, perf_counter() - export_started)
+                dur_str = get_mp3_duration_str(staged_path)
+            elif len(tempfiles) == 1:
+                shutil.copyfile(tempfiles[0], staged_path)
+                dur_str = get_mp3_duration_str(staged_path)
             else:
                 combined = AudioSegment.empty()
                 for tf in tempfiles:
                     audio = AudioSegment.from_file(tf, format="mp3")
                     combined += audio
-                    combined += AudioSegment.silent(duration=800)
+                    if inter_chunk_pause_ms:
+                        combined += AudioSegment.silent(duration=inter_chunk_pause_ms)
 
                 for name in file_list:
                     set_file_status(name, "导出 MP3...", spinning=(name == leader))
 
-                combined.export(opath, format="mp3")
+                combined.export(staged_path, format="mp3")
                 dur_str = seconds_to_str(int(round(len(combined) / 1000)))
 
-            for tf in tempfiles:
+            for tf in disposable:
                 if os.path.exists(tf):
                     try:
                         os.remove(tf)
@@ -502,10 +871,23 @@ def _process_audio_chunk(
                 for name in file_list:
                     set_file_status(name, "正在写入书籍信息...", spinning=(name == leader))
                 metadata_written = embed_mp3_metadata(
-                    opath,
+                    staged_path,
                     cover_path=cover_path,
                     metadata=audio_metadata,
                 )
+
+            if stop_flag_check():
+                for name in file_list:
+                    set_file_status(name, '已中断', spinning=False)
+                return TTSResult.STOPPED
+            # Hard-link creation fails if another file appeared while processing.
+            # This prevents replacing user output in that race.
+            os.link(staged_path, opath)
+            if cache_dir:
+                if resume_completed is None:
+                    shutil.rmtree(cache_dir, ignore_errors=True)
+                else:
+                    resume_completed.append(cache_dir)
 
             status_details = []
             if dur_str:
@@ -529,15 +911,18 @@ def _process_audio_chunk(
             set_error(file_list[0], e)
             for name in file_list:
                 set_file_status(name, "失败：合并/导出错误", spinning=False)
-            for tf in tempfiles:
+            for tf in disposable:
                 if os.path.exists(tf):
                     try:
                         os.remove(tf)
                     except Exception:
                         pass
             return TTSResult.FAILED
+        finally:
+            if staged_path and os.path.exists(staged_path):
+                os.remove(staged_path)
 
-    for tf in tempfiles:
+    for tf in disposable:
         try:
             os.remove(tf)
         except Exception:

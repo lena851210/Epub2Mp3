@@ -1,4 +1,5 @@
 import os
+import json
 import tempfile
 import threading
 import unittest
@@ -120,7 +121,25 @@ class EdgeTTSWrapperTests(unittest.TestCase):
         )
 
 
+class VerifiedPronunciationTests(unittest.TestCase):
+    @patch("models.edge_tts.Communicate", FakeCommunicate)
+    def test_wrapper_does_not_rewrite_ab_original(self):
+        EdgeTTSWrapper().text_to_speech("她屏住呼吸。", "云健(男)", 0.8, 0, 100, "unused.mp3")
+        self.assertEqual(FakeCommunicate.calls[-1]["text"], "她屏住呼吸。")
+
+
 class ConfigManagerTests(unittest.TestCase):
+    def test_old_global_correction_switch_is_retired_without_changing_other_preferences(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, 'config.json')
+            with open(path, 'w', encoding='utf-8') as stream:
+                json.dump({'pronunciation_corrections': False, 'last_txt_dir': 'keep-book',
+                           'edge': {'speed': .9}}, stream)
+            config = ConfigManager(path)
+            self.assertNotIn('pronunciation_corrections', config.config)
+            self.assertEqual(config.get('last_txt_dir'), 'keep-book')
+            self.assertEqual(config.get('edge'), {'speed': .9})
+
     def test_new_config_uses_product_voice_defaults(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             config = ConfigManager(os.path.join(temp_dir, "config.json"))

@@ -1,0 +1,2027 @@
+"""个人纠音词库：规则编辑与音色试听分开，所有替换均为完整字面词组。"""
+import platform
+import queue
+import subprocess
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from copy import deepcopy
+from pathlib import Path
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+from models import VOICE_MAPPING, TTSRequestStopped
+from audio_processor import build_output_path
+from pronunciation_store import book_key, count_rule_matches, resolve_rules, rule_key, is_single_hanzi, rule_matches, text_hash
+from pronunciation_check import scan_text
+from pronunciation_readings import display_pinyin, contextual_pinyin, original_reference_pinyin
+from pronunciation_review_store import ReviewStore
+from pronunciation_locations import find_rule_locations
+from pronunciation_context import make_occurrence, sentence_preview
+from pronunciation_boundaries import crosses_known_word
+from pronunciation_choices import location_states, matches_at, original_choice_rule, validate_finding
+from pronunciation_memory import shared_phrase_error
+from pronunciation_excerpt import excerpt_finding, excerpt_span, source_span
+from correction_updates import CorrectionUpdateStore
+from pronunciation_workflow import origin_for, origin_label, iter_location_details, location_details, chapter_review, audio_targets, covering_record
+from ui_dialogs import ask_unsaved_changes, ask_discard_correction, ask_delete_rule
+
+
+def preview_input_error(term, replacement, sample, candidate):
+    """原文试听独立于纠音设置；只有纠音版需要完整词条。"""
+    if not sample.strip():
+        return '请先填写要试听的原句。'
+    if len(sample) > 500:
+        return '试听原句最多 500 字，请缩短后重试。'
+    if candidate:
+        if not term or not replacement:
+            return '请填写原文与替换文字，再试听纠音；原文可直接试听。'
+        if term not in sample:
+            return '原句中没有找到这个原词，请检查完整词组。'
+        if term == replacement:
+            return '原词与替代文字相同，请填写不同的朗读替代文字。'
+    return ''
+
+
+def correction_input_error(term, replacement):
+    if not term:
+        return '请填写要纠正的字或词组。'
+    if not replacement:
+        return '请在“替换为”填写同音汉字。'
+    if term == replacement:
+        return '两栏文字相同，无需纠音。可放弃修改，或删除不需要的词条。'
+    if len(term) > 80 or len(replacement) > 160:
+        return '原词最多 80 字，替代文字最多 160 字。'
+    return ''
+
+
+def has_chapter_audio(directory):
+    """按输出目录判断后续应首次生成还是更新，不读取音频内容。"""
+    return bool(directory) and any(path.is_file() and path.suffix.lower() == '.mp3'
+                                   for path in Path(directory).glob('*'))
+
+
+def correction_library_rules(rules, directory):
+    """统一展示本书与通用记录，包括明确保留原音的决定。"""
+    current_book = book_key(directory)
+    return [rule for rule in rules if not rule['book'] or rule['book'] == current_book]
+
+
+def correction_scope_label(rule):
+    position = rule.get('occurrence')
+    if position:
+        location = f"第 {position['line']} 行" if position.get('line') else f"第 {position['raw_offset'] + 1} 字"
+        return f"仅此处 · {location} · {Path(position['source']).stem}"
+    return '本书相同搭配' if rule['book'] else '所有书籍的相同搭配'
+
+
+class PronunciationDialog:
+    def __init__(self, app, store):
+        self.app, self.store = app, store
+        self.directory = app.txt_dir.get().strip()
+        self.output_directory = app.get_audio_output_dir() if hasattr(app, 'get_audio_output_dir') else ''
+        self.has_existing_audio = has_chapter_audio(self.output_directory)
+        self.update_store = CorrectionUpdateStore(store.path.with_name('pronunciation_audio_updates.json')) if self.output_directory else None
+        self.pending_chapters, self.updates_error, self._update_jobs = {}, '', 0
+        self._update_stamp = None
+        if self.update_store:
+            try:
+                self.pending_chapters = self.update_store.pending(self.directory, self.output_directory)
+            except (OSError, ValueError) as error:
+                self.updates_error = str(error)
+            if not hasattr(app, 'correction_update_executor'):
+                app.correction_update_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='correction-updates')
+        self.book_label = f'本书相同词组 · {Path(self.directory).name}' if self.directory else '本书相同词组（未选择 TXT 目录）'
+        self.rules = store.load()
+        self.review_store = ReviewStore(store.path.with_name('pronunciation_reviews.json'))
+        self.confirmed = self.review_store.confirmed(self.directory)
+        self._deleted_rules = []
+        self._library_rule_id = None
+        self._location_revision = 0
+        self._selected_target = None
+        self._sentence_job = None
+        self._preferred_location = None
+        self.here_label = '仅此处'
+        self.current_id = None
+        self.validated_signature = None
+        self.heard = set()
+        self.busy = False
+        self.active_preview = None
+        self._loading = True
+        self._sync_sample = False
+        self._baseline = None
+        self._selection_guard = False
+        self._cancel = threading.Event()
+        self._events = queue.Queue()
+        self._review_executor = None
+        self._review_future = None
+        self._review_job = None
+        self._chapter_review_cache = None
+        self._count_revision = 0
+        self._count_job = None
+        self._last_match_key = None
+        self.current_items = []
+        self.occurrence_position = 0
+        self.current_group = None
+        self._source_panel = None
+        self._autosave_job = None
+        self._autosaving = False
+        self._panel_drafts = {}
+        self._tab_guard = False
+        self._reading_choices = ()
+        self.window = tk.Toplevel(app.root)
+        self.window.title('读音纠正' + (f' · {Path(self.directory).name}' if self.directory else ''))
+        self.window.geometry('1020x650')
+        self.window.minsize(980, 620)
+        self.window.columnconfigure(0, weight=1)
+        self.window.rowconfigure(1, weight=1)
+        self.window.protocol('WM_DELETE_WINDOW', self.close)
+        ttk.Label(self.window, text='读音纠正', font=('TkDefaultFont', 16, 'bold')).grid(row=0, column=0, sticky='w', padx=20, pady=(10, 8))
+        self.panes = panes = ttk.Panedwindow(self.window, orient='horizontal')
+        panes.grid(row=1, column=0, sticky='nsew', padx=20)
+        left = ttk.Frame(panes, padding=(0, 0, 5, 0))
+        right_container = ttk.Frame(panes, padding=(5, 0, 0, 0))
+        panes.add(left, weight=2)
+        panes.add(right_container, weight=3)
+        right_container.columnconfigure(0, weight=1)
+        right_container.rowconfigure(0, weight=1)
+        self.version_tabs = ttk.Notebook(right_container, width=1, height=1, takefocus=True)
+        self.version_tabs.grid(row=0, column=0, columnspan=2, sticky='nsew')
+        self.version_pages = []
+        for title in ('保留原音', '使用纠音'):
+            page = ttk.Frame(self.version_tabs)
+            page.columnconfigure(0, weight=1)
+            page.rowconfigure(0, weight=1)
+            self.version_tabs.add(page, text=title)
+            self.version_pages.append(page)
+        # 两种读法共享同一份原句和编辑状态，内容跟随选中的标签页。
+        self.editor_panel = ttk.Frame(self.version_tabs)
+        self.editor_panel.grid(in_=self.version_pages[0], row=0, column=0, sticky='nsew')
+        self.editor_panel.columnconfigure(0, weight=1)
+        self.editor_panel.rowconfigure(0, weight=1)
+        self.editor_canvas = tk.Canvas(self.editor_panel, highlightthickness=0, borderwidth=0)
+        self.editor_canvas.grid(row=0, column=0, sticky='nsew')
+        body_scrollbar = ttk.Scrollbar(self.editor_panel, orient='vertical', command=self.editor_canvas.yview)
+        body_scrollbar.grid(row=0, column=1, sticky='ns')
+        self.editor_scrollbar = body_scrollbar
+        self.editor_canvas.configure(yscrollcommand=self.update_editor_scrollbar)
+        right = ttk.Frame(self.editor_canvas)
+        body_window = self.editor_canvas.create_window(0, 0, anchor='nw', window=right)
+        self.editor_body = right
+        right.bind('<Configure>', self.layout_editor_body)
+        self.editor_canvas.bind('<Configure>', lambda event: self.editor_canvas.itemconfigure(body_window, width=event.width))
+        def scroll_editor(event):
+            if str(event.widget).startswith(str(right_container)) and not isinstance(event.widget, (tk.Text, ttk.Combobox)):
+                if self.editor_canvas.yview() != (0.0, 1.0) and event.delta:
+                    self.editor_canvas.yview_scroll(-1 if event.delta > 0 else 1, 'units')
+        self.window.bind('<MouseWheel>', scroll_editor)
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(0, weight=1)
+        self.bottom_bar = ttk.Frame(self.window)
+        self.bottom_bar.grid(row=2, column=0, sticky='ew', padx=20, pady=(8, 0))
+        self.bottom_bar.columnconfigure(1, weight=1)
+        toolbar = ttk.Frame(self.bottom_bar)
+        toolbar.grid(row=0, column=0, sticky='nw')
+        ttk.Button(toolbar, text='使用帮助', command=self.show_help).pack(side='left')
+        ttk.Button(toolbar, text='纠音记录…', command=self.show_library).pack(side='left', padx=(8, 0))
+        self.notebook = ttk.Notebook(left)
+        self.notebook.grid(row=0, column=0, sticky='nsew')
+        self.check_tab = ttk.Frame(self.notebook)
+        self.manual_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.manual_tab, text='查找原文')
+        self.notebook.add(self.check_tab, text='建议试听')
+        self.library_window = tk.Toplevel(self.window)
+        self.library_window.title('纠音记录')
+        self.library_window.geometry('850x470')
+        self.library_window.minsize(520, 360)
+        self.library_window.withdraw()
+        self.library_window.transient(self.window)
+        self.library_window.protocol('WM_DELETE_WINDOW', self.library_window.withdraw)
+        self.library_window.columnconfigure(0, weight=1)
+        self.library_window.rowconfigure(0, weight=1)
+        library = ttk.Frame(self.library_window, padding=12)
+        library.grid(row=0, column=0, sticky='nsew')
+        library.columnconfigure(0, weight=1)
+        library.rowconfigure(0, weight=1)
+        self.notebook.select(self.manual_tab if self.has_existing_audio else self.check_tab)
+        table = ttk.Frame(library)
+        table.grid(row=0, column=0, sticky='nsew')
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+        self.tree = ttk.Treeview(table, columns=('term', 'replacement', 'scope', 'origin'), show='tree headings', selectmode='browse', height=10)
+        self.tree.heading('#0', text='启用')
+        self.tree.column('#0', width=48, minwidth=42, stretch=False)
+        for col, title, width in [('term', '词语', 100), ('replacement', '读法', 200), ('scope', '适用范围', 160), ('origin', '原始出处', 290)]:
+            self.tree.heading(col, text=title)
+            self.tree.column(col, width=width, minwidth=55)
+        self.tree.grid(row=0, column=0, sticky='nsew')
+        scrollbar = ttk.Scrollbar(table, orient='vertical', command=self.tree.yview)
+        scrollbar.grid(row=0, column=1, sticky='ns')
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        self.tree.bind('<<TreeviewSelect>>', lambda _event: self.delete_btn.configure(
+            state='normal' if self.tree.selection() else 'disabled'))
+        self.tree.bind('<Double-Button-1>', self.open_library_row)
+        self.tree.bind('<Return>', self.select)
+        self.tree.bind('<Button-1>', self.library_click)
+        self.tree.bind('<space>', self.library_space)
+        library_actions = ttk.Frame(library)
+        library_actions.grid(row=1, column=0, sticky='ew', pady=(8, 0))
+        ttk.Button(library_actions, text='新增记录', command=self.new_from_library).pack(side='left', padx=(0, 8))
+        self.delete_btn = ttk.Button(library_actions, text='删除词条', command=self.delete_rule, state='disabled')
+        self.delete_btn.pack(side='left')
+        self.undo_delete_btn = ttk.Button(library_actions, text='撤销删除', command=self.undo_delete, state='disabled')
+        self.undo_delete_btn.pack(side='right')
+        ttk.Label(library, text='双击记录可定位或编辑。拼音供参考。', foreground='#555555').grid(row=2, column=0, sticky='w', pady=(5, 6))
+        right.columnconfigure(0, weight=1)
+        self.fields = {key: tk.StringVar() for key in ('term', 'replacement', 'reading', 'sample')}
+        self.scope = tk.StringVar(value=self.book_label)
+        self.voice = app.voice_var
+        self.enabled = tk.BooleanVar(value=True)
+        self.version = tk.StringVar(value='original')
+        self.version_tabs.bind('<Button-1>', self.version_tab_click)
+        self.version_tabs.bind('<<NotebookTabChanged>>', self.version_tab_changed)
+        for key in ('<space>', '<Return>'):
+            self.version_tabs.bind(key, self.activate_selected_version_tab)
+        section_padding = (12, 0)
+        self.setup_frame = setup = ttk.Frame(right, padding=section_padding)
+        setup.grid(row=2, column=0, sticky='ew', pady=(10, 0))
+        setup.columnconfigure(1, weight=1)
+        self.pinyin_text = {key: tk.StringVar() for key in ('term', 'replacement')}
+        for row, (key, title) in enumerate([('term', '原文'), ('replacement', '替换为')], start=1):
+            row_spacing = (0, 6) if key == 'term' else 0
+            ttk.Label(setup, text=title).grid(row=row, column=0, sticky='w', padx=(0, 12), pady=row_spacing)
+            if key == 'replacement':
+                field = ttk.Frame(setup)
+                field.grid(row=row, column=1, sticky='ew', pady=row_spacing)
+                field.columnconfigure(1, weight=1)
+                self.reading_picker = ttk.Menubutton(field, text='已有读法')
+                self.reading_menu = tk.Menu(self.reading_picker, tearoff=False)
+                self.reading_picker.configure(menu=self.reading_menu)
+                self.reading_picker.grid(row=0, column=0, padx=(0, 6))
+                self.reading_picker.grid_remove()
+                self.replacement_entry = ttk.Entry(field, textvariable=self.fields[key], width=12)
+                self.replacement_entry.grid(row=0, column=1, sticky='ew')
+            else:
+                ttk.Entry(setup, textvariable=self.fields[key], width=16).grid(row=row, column=1, sticky='ew', pady=row_spacing)
+            ttk.Label(setup, textvariable=self.pinyin_text[key], width=15, wraplength=120).grid(
+                row=row, column=2, sticky='w', padx=(10, 0), pady=row_spacing)
+        self.scope_frame = ttk.Frame(right, padding=section_padding)
+        self.scope_frame.grid(row=3, column=0, sticky='ew', pady=(12, 0))
+        self.applied_scope_label = ttk.Label(self.scope_frame, foreground='#555555')
+        self.applied_scope_label.grid(row=0, column=0, columnspan=4, sticky='w', pady=(0, 4))
+        self.applied_scope_label.grid_remove()
+        self.scope_title = ttk.Label(self.scope_frame, text='修改范围')
+        self.scope_title.grid(row=1, column=0, sticky='nw', padx=(0, 12))
+        self.scope_radios = []
+        for value, label in [(self.here_label, '仅此处'), (self.book_label, '本书相同词组'), ('所有书籍', '所有书籍')]:
+            button = ttk.Radiobutton(self.scope_frame, text=label, variable=self.scope, value=value, command=self.scope_selected)
+            button.grid(row=1, column=len(self.scope_radios)+1, sticky='w', padx=(0, 8))
+            self.scope_radios.append(button)
+        self.scope_combo = ttk.Combobox(setup, textvariable=self.scope, values=[self.here_label, self.book_label, '所有书籍'], state='readonly', width=28)
+        self.scope_combo.grid(row=3, column=1, columnspan=2, sticky='ew')
+        self.local_scope_frame = ttk.Frame(setup)
+        self.local_scope_frame.grid(row=3, column=1, columnspan=2, sticky='ew')
+        ttk.Label(self.local_scope_frame, text='仅此处').pack(side='left')
+        self.remember_btn = ttk.Button(self.local_scope_frame, text='复用这个搭配…', command=self.remember_phrase)
+        self.remember_btn.pack(side='right')
+        self.review_text = tk.StringVar()
+        self.listen_frame = listen = ttk.Frame(right, padding=section_padding)
+        listen.grid(row=1, column=0, sticky='ew', pady=(12, 0))
+        listen.columnconfigure(0, weight=1)
+        self.sample_label = tk.StringVar(value='试听例句（可编辑，最多 500 字）')
+        self.source_text = tk.StringVar(value='查找后选择一处原文，或手动填写例句。')
+        self.target_caption = tk.StringVar()
+        self.target_label = ttk.Label(listen, textvariable=self.target_caption, font=('TkDefaultFont', 13, 'bold'))
+        self.target_label.grid(row=0, column=0, sticky='w', pady=(0, 5))
+        self.source_label = ttk.Label(listen, textvariable=self.source_text, foreground='#555555', wraplength=480)
+        self.source_label.grid(row=1, column=0, columnspan=2, sticky='w')
+        sample_frame = ttk.Frame(listen)
+        sample_frame.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(5, 0))
+        sample_frame.columnconfigure(0, weight=1)
+        self.sample_text = tk.Text(sample_frame, height=4, width=38, wrap='word', undo=True, font=('TkDefaultFont', 14), padx=10, pady=8, spacing3=5)
+        self.sample_text.grid(row=0, column=0, sticky='ew')
+        sample_bar = ttk.Scrollbar(sample_frame, orient='vertical', command=self.sample_text.yview)
+        sample_bar.grid(row=0, column=1, sticky='ns')
+        self.sample_text.configure(yscrollcommand=sample_bar.set)
+        self.sample_text.tag_configure('term', background='#fff0bd')
+        self.sample_text.bind('<<Modified>>', self.sample_modified)
+        self.restore_sample_btn = ttk.Button(listen, text='恢复原句', command=self.restore_sample)
+        self.restore_sample_btn.grid(row=0, column=1, sticky='e', padx=(6, 0))
+        self.restore_sample_btn.grid_remove()
+        self.preview_bar = preview_actions = ttk.Frame(right, padding=section_padding)
+        preview_actions.grid(row=4, column=0, sticky='ew', pady=(10, 0))
+        self.original_btn = ttk.Button(preview_actions, text='试听原文', width=10, command=lambda: self.preview(False))
+        self.original_btn.pack(side='left')
+        self.candidate_btn = ttk.Button(preview_actions, text='试听纠音', width=10, command=lambda: self.preview(True))
+        self.state = tk.StringVar()
+        self.sentence_effect_text = tk.StringVar(value='整句纠音会同时应用本句所有启用词条。')
+        self.listen_controls = listen_controls = ttk.Frame(right, padding=section_padding)
+        listen_controls.grid(row=5, column=0, sticky='ew', pady=(10, 12))
+        listen_controls.columnconfigure(0, weight=1)
+        navigation = ttk.Frame(listen_controls)
+        navigation.grid(row=0, column=0, sticky='ew')
+        self.previous_btn = ttk.Button(navigation, text='上一处', width=7, command=lambda: self.move_occurrence(-1), state='disabled')
+        self.previous_btn.pack(side='left')
+        self.next_btn = ttk.Button(navigation, text='下一处', width=7, command=lambda: self.move_occurrence(1), state='disabled')
+        self.next_btn.pack(side='left', padx=(6, 8))
+        self.occurrence_counter = tk.StringVar()
+        ttk.Label(navigation, textvariable=self.occurrence_counter, wraplength=140).pack(side='left')
+        self.select_phrase_btn = ttk.Button(navigation, text='选中文字纠音', command=self.use_selected_phrase)
+        # 选择文字后点击‘使用纠音’即可，不再单独显示选字按钮。
+        self.next_word_btn = ttk.Button(navigation, text='下一个词', command=self.next_word)
+        self.action_footer = footer = ttk.Frame(listen_controls)
+        footer.grid(row=1, column=0, sticky='ew')
+        self.save_btn = ttk.Button(footer, text='保存纠音', command=self.confirm_choice)
+        # 保存由输入后的自动保存处理。
+        self.discard_btn = ttk.Button(footer, text='放弃修改', command=self.discard_edits)
+        self.save_hint = tk.StringVar()
+        self.save_hint_label = ttk.Label(right_container, textvariable=self.save_hint, foreground='#8a3c10', wraplength=500)
+        self.save_hint_label.grid(row=3, column=0, columnspan=2, sticky='w', pady=(4, 0))
+        self.save_hint_label.grid_remove()
+        self.match_text = tk.StringVar(value='输入原词后自动统计当前书匹配数量。')
+        self.scope_impact_label = ttk.Label(setup, textvariable=self.match_text, foreground='#555555', wraplength=420)
+        self.scope_impact_label.grid(row=4, column=0, columnspan=3, sticky='w', pady=(7, 0))
+        self.rebuild_btn = ttk.Button(footer, text='查看并重做章节…', command=self.open_chapter_rebuild, state='disabled')
+        self.audio_update_bar = ttk.Frame(self.bottom_bar)
+        self.audio_update_bar.grid(row=0, column=1, sticky='e', padx=(12, 0))
+        self.audio_update_bar.columnconfigure(0, weight=1)
+        self.audio_update_text = tk.StringVar()
+        self.audio_update_label = ttk.Label(self.audio_update_bar, textvariable=self.audio_update_text, wraplength=260)
+        self.audio_update_label.grid(row=1, column=0, columnspan=2, sticky='w', pady=(4, 0))
+        self.chapter_review_text = tk.StringVar()
+        ttk.Label(self.audio_update_bar, textvariable=self.chapter_review_text, wraplength=330).grid(row=0, column=0, sticky='w')
+        self.audio_update_btn = ttk.Button(self.audio_update_bar, text='更新音频…', command=self.finish_audio)
+        self.audio_update_btn.grid(row=0, column=1, padx=(8, 0))
+        self.audio_update_bar.grid_remove()
+        self.status = tk.StringVar()
+        status_bar = ttk.Frame(self.window)
+        status_bar.grid(row=3, column=0, sticky='ew', padx=20, pady=(8, 10))
+        ttk.Label(status_bar, textvariable=self.status, wraplength=760).grid(row=0, column=0, sticky='w')
+        for variable in self.fields.values():
+            variable.trace_add('write', self.changed)
+        self.fields['term'].trace_add('write', self.ensure_single_scope)
+        for variable in (self.scope, self.enabled):
+            variable.trace_add('write', self.changed)
+        self.version.trace_add('write', self.version_changed)
+        from pronunciation_scan_dialog import BookCheckPanel
+        from pronunciation_manual import ManualCorrectionPanel
+        self.check_panel = BookCheckPanel(self, self.check_tab)
+        self.manual_panel = ManualCorrectionPanel(self, self.manual_tab)
+        self.refresh(update_readings=False)
+        self._loading = False
+        self._last_audio_signature = self.signature()
+        self._baseline = self.form_state()
+        self.update_state()
+        self._poll_job = self.window.after(100, self.poll_events)
+        self.window.after_idle(lambda: self.panes.sashpos(0, int(self.panes.winfo_width() * .46)))
+        self._active_tab = self.notebook.select()
+        self.notebook.bind('<<NotebookTabChanged>>', self.tab_changed)
+        self._auto_job = None  # 自动预检由主窗口在 TXT 就绪后运行。
+        preflight = getattr(app, 'pronunciation_preflight', None)
+        if preflight is not None and preflight.directory == book_key(self.directory):
+            if preflight.error:
+                self.check_panel.failed = True
+                self.check_panel.status.set('检查未完成：'+preflight.error)
+                self.check_panel.refresh_empty()
+            elif not preflight.running:
+                self.check_panel.preflight_signature = preflight.signature
+                self.check_panel.set_groups(preflight.groups)
+            else:
+                self.check_panel.status.set('正在检查整本书的读音…')
+
+    def show_library(self):
+        self.library_window.deiconify()
+        self.library_window.lift()
+
+    def begin_correction(self):
+        self.choose_version('corrected')
+        self.replacement_entry.focus_set()
+        self.window.after_idle(self.reveal_replacement)
+        self.status.set('')
+
+    def reveal_replacement(self):
+        if not self.window.winfo_exists() or self.version.get() != 'corrected':
+            return
+        self.window.update_idletasks()
+        bottom = self.replacement_entry.winfo_rooty()+self.replacement_entry.winfo_height()
+        if bottom > self.editor_canvas.winfo_rooty()+self.editor_canvas.winfo_height():
+            self.editor_canvas.yview_moveto(1.0)
+
+    def keep_original(self):
+        return self.choose_version('original')
+
+    def new_from_library(self):
+        self.library_window.withdraw()
+        self.new()
+
+    def cancel_autosave(self):
+        if getattr(self, '_autosave_job', None) is not None:
+            self.window.after_cancel(self._autosave_job)
+            self._autosave_job = None
+
+    def schedule_autosave(self):
+        if self._loading or self._autosaving:
+            return
+        self.cancel_autosave()
+        if self.dirty():
+            self._autosave_job = self.window.after(700, self.flush_autosave)
+
+    def flush_autosave(self, force=False):
+        self.cancel_autosave()
+        if self._loading or self._autosaving or (not force and not self.dirty()):
+            return True
+        if self.busy:
+            self._autosave_job = self.window.after(250, self.flush_autosave)
+            return False
+        error = self.input_error()
+        if error:
+            self.status.set('尚未保存：' + error)
+            return False
+        self._autosaving = True
+        try:
+            saved = self.confirm_choice()
+            if saved:
+                self.status.set('已自动保存')
+            return saved
+        finally:
+            self._autosaving = False
+            self.cancel_autosave()
+
+    def input_error(self):
+        term, replacement = self.fields['term'].get().strip(), self.fields['replacement'].get().strip()
+        if self.version.get() == 'corrected':
+            error = correction_input_error(term, replacement)
+            if error:
+                return error
+        elif not term:
+            return '请先选择原文字词。'
+        if self.scope.get() != self.here_label:
+            error = shared_phrase_error(term)
+            if error:
+                return error
+        elif not self.current_items:
+            old = next((rule for rule in self.rules if rule['id'] == self._library_rule_id), None)
+            if not (old and not old['enabled'] and old.get('occurrence') and old['term'] == term):
+                return '请先定位原文。'
+        try:
+            if self.current_items:
+                self.target_offset()
+                self.preview_finding()
+        except (ValueError, OSError) as error:
+            return str(error)
+        return ''
+
+    def version_tab_click(self, event):
+        try:
+            index = self.version_tabs.index(f'@{event.x},{event.y}')
+        except tk.TclError:
+            return
+        self.version_tabs.focus_set()
+        return self.activate_version_tab(index)
+
+    def activate_selected_version_tab(self, _event):
+        tab = self.version_tabs.select()
+        return self.activate_version_tab(self.version_tabs.index(tab)) if tab else 'break'
+
+    def activate_version_tab(self, index):
+        if self.version_tabs.tab(index, 'state') == 'normal':
+            self.choose_version(('original', 'corrected')[index])
+        return 'break'
+
+    def version_tab_changed(self, _event):
+        tab = self.version_tabs.select()
+        if not tab:
+            return
+        index = self.version_tabs.index(tab)
+        if ('original', 'corrected')[index] != self.version.get():
+            self.activate_version_tab(index)
+
+    def choose_version(self, mode):
+        if self._loading:
+            return False
+        self.cancel_autosave()
+        self._loading = True
+        self.version.set(mode)
+        self._loading = False
+        if mode == 'corrected':
+            try:
+                selection = self.sample_text.get('sel.first', 'sel.last').strip()
+            except tk.TclError:
+                selection = ''
+            if selection:
+                self.use_selected_phrase()
+            self.update_state()
+            if self._reading_choices and not self.fields['replacement'].get().strip():
+                self.reading_picker.focus_set()
+            else:
+                self.replacement_entry.focus_set()
+            if self.fields['replacement'].get().strip():
+                return self.flush_autosave(force=True)
+            return True
+        self.update_state()
+        return self.flush_autosave(force=True)
+
+    def scope_selected(self):
+        self.update_state()
+        self.flush_autosave(force=True)
+
+    def tab_changed(self, _event=None):
+        target = self.notebook.select()
+        if self._loading or self._tab_guard or target == self._active_tab:
+            return
+        if self.busy:
+            self.stop_preview()
+        if not self.discard_or_save():
+            self.notebook.select(self._active_tab)
+            return
+        self._panel_drafts[self._active_tab] = self.capture_editor() if not self.dirty() else None
+        self._active_tab = target
+        snapshot = self._panel_drafts.get(target)
+        if snapshot:
+            self.restore_editor(snapshot)
+        else:
+            self.reset_form()
+            panel = self.manual_panel if target == str(self.manual_tab) else self.check_panel
+            if panel.listing.get_children():
+                panel.listing.selection_set(panel.listing.get_children()[0])
+                if panel is self.check_panel:
+                    panel.chosen = None
+                panel.select()
+        self.sync_visible_selection()
+
+    def capture_editor(self):
+        return dict(fields={key: value.get() for key, value in self.fields.items()},
+                    scope=self.scope.get(), version=self.version.get(), enabled=self.enabled.get(),
+                    attrs={key: deepcopy(getattr(self, key)) for key in (
+                        'current_items', 'occurrence_position', 'current_group', 'current_id',
+                        '_library_rule_id', '_selected_target', '_baseline')}, panel=self._source_panel)
+
+    def restore_editor(self, snapshot):
+        self.cancel_autosave()
+        self._loading = True
+        for key, value in snapshot['attrs'].items():
+            setattr(self, key, deepcopy(value))
+        self._source_panel = snapshot['panel']
+        self.scope.set(snapshot['scope'])
+        self.version.set(snapshot['version'])
+        self.enabled.set(snapshot['enabled'])
+        for key, value in snapshot['fields'].items():
+            self.fields[key].set(value)
+        self._loading = False
+        if self.current_items:
+            item = self.current_items[self.occurrence_position]
+            self.source_text.set(f"{item['source']} · 第 {item['line']} 行")
+            if self._source_panel:
+                self._source_panel.reflect(item)
+        if self.current_items and self._source_panel:
+            self._loading = True
+            self.set_finding_rule(self.current_items[self.occurrence_position])
+            self._loading = False
+            self._baseline = self.form_state()
+        self.changed()
+        self.update_occurrence_controls()
+        self.update_state()
+
+    def sync_visible_selection(self):
+        if self._loading or self._autosaving:
+            return
+        panel = self.manual_panel if self.notebook.select() == str(self.manual_tab) else self.check_panel
+        if self._source_panel is not panel or not self.current_items:
+            return
+        current = self.current_items[self.occurrence_position]
+        visible = panel.has_location(current) if hasattr(panel, 'has_location') else any(
+            item['review_id'] == current['review_id'] for item in panel.results)
+        if not visible:
+            if not self.discard_or_save():
+                # 筛选不丢掉尚未完成的修改；当前行保留至用户完成。
+                if panel is self.check_panel:
+                    panel.chosen = current['review_id']
+                    panel.filter()
+                return
+            self.reset_form()
+
+    def next_word(self):
+        if getattr(self._source_panel, 'sample_mode', False):
+            self.check_panel.next_group()
+
+    def restore_sample(self):
+        if self.current_items:
+            self.fields['sample'].set(self.current_items[self.occurrence_position]['context'])
+            self.status.set('已恢复原句；试听删减不会修改正文。')
+
+    def preview_finding(self):
+        if not self.current_items:
+            return None
+        item = self.current_items[self.occurrence_position]
+        return excerpt_finding(item, self.fields['sample'].get(), self.fields['term'].get().strip(), self.target_offset())
+
+    def show_help(self):
+        messagebox.showinfo('如何纠音',
+            '生成前可看“建议试听”；已听到错误时，用“查找原文”定位。查找结果可按需修改。\n\n'
+            '“建议试听”按上下文区分多音词的用法，例如“一行人”和“一行字”。每种用法抽听最多 3 句。\n\n'
+            '点击“保留原音”立即记住。使用纠音时，可选已有读法或手填同音汉字（屏住 → 丙住），停笔后自动保存。范围默认仅此处。\n\n'
+            '“纠音记录”保存两种读法及范围，重开后继续沿用。蓝色音频按钮表示当前章已列出的核对项全部确认或遵循记录，普通按钮仍可生成。\n'
+            '原文和纠音试听使用主界面的语音设置。试听稿可以删去前后文，并恢复原句；原始 TXT 不变。\n\n'
+            '建议无需逐项清零，也不代表已经发现误读。Edge 需要联网；选择 Qwen 时在本机离线生成。', parent=self.window)
+
+    def signature(self):
+        settings = ()
+        get_qwen_options = getattr(getattr(self, 'app', None), 'current_qwen_options', None)
+        if get_qwen_options is not None:
+            try:
+                settings = (get_qwen_options(),)
+            except ValueError:
+                settings = (None,)
+        return tuple(self.fields[key].get().strip() for key in ('term', 'replacement', 'sample')) + (self.voice.get(), self.scope.get()) + settings
+
+    def form_state(self):
+        # 翻阅原句是查看上下文，不是修改规则；手动添加模式仍保存例句修改。
+        keys = ('term', 'replacement', 'reading') if self.current_items or getattr(self, '_library_rule_id', None) else tuple(self.fields)
+        values = tuple(self.fields[key].get() for key in keys) + (self.scope.get(), self.enabled.get())
+        # 展开空白修改区只是查看；填入替代文字后才形成版本草稿。
+        if not hasattr(self, 'version'):
+            return values
+        mode = self.version.get() if self.fields['replacement'].get().strip() else 'original'
+        return values + (mode,)
+
+    def dirty(self):
+        return self._baseline is not None and self.form_state() != self._baseline
+
+    def discard_or_save(self):
+        if self.busy:
+            self.status.set('请先停止试听，再切换词条。')
+            return False
+        if not self.dirty():
+            return True
+        if hasattr(self, '_autosave_job') and self.flush_autosave():
+            return True
+        original = hasattr(self, 'version') and self.version.get() == 'original'
+        error = self.input_error() if hasattr(self, '_autosave_job') else (
+            ('' if self.current_items else '请先选择一处原文。') if original else correction_input_error(self.fields['term'].get().strip(), self.fields['replacement'].get().strip()))
+        answer = ask_unsaved_changes(self.window, can_save=not error, reason=error)
+        return (self.confirm_choice() if hasattr(self, 'version') else self.save()) if answer is True else answer is False
+
+    def version_changed(self, *_args):
+        if self._loading:
+            return
+        self.update_state()
+
+    def refresh_reading_picker(self, original):
+        if original:
+            self.reading_picker.grid_remove()
+            return
+        term = self.fields['term'].get().strip()
+        choices = tuple(dict.fromkeys(rule['replacement'] for rule in self.rules
+                                     if rule['term'] == term and rule['enabled'] and not rule.get('use_original')))
+        if choices != self._reading_choices:
+            self._reading_choices = choices
+            self.reading_menu.delete(0, 'end')
+            for replacement in choices:
+                self.reading_menu.add_command(label=f'{display_pinyin(replacement)} · {replacement}',
+                    command=lambda text=replacement: self.fields['replacement'].set(text))
+        if choices:
+            self.reading_picker.grid()
+        else:
+            self.reading_picker.grid_remove()
+
+    def close(self):
+        if self.busy:
+            self.stop_preview()
+            self.status.set('正在停止试听，结束后可关闭。')
+            return
+        if self.discard_or_save():
+            self.cancel_autosave()
+            if self._auto_job is not None:
+                self.window.after_cancel(self._auto_job)
+            self.check_panel.close()
+            self.manual_panel.close()
+            self.window.after_cancel(self._poll_job)
+            if self._count_job is not None:
+                self.window.after_cancel(self._count_job)
+            if self._sentence_job is not None:
+                self.window.after_cancel(self._sentence_job)
+            if self._review_executor is not None:
+                # 允许最后一轮统计在窗口关闭后把新数量回写到首页。
+                self._review_executor.shutdown(wait=False)
+            self.window.destroy()
+            return True
+        return False
+
+    def sample_modified(self, _event=None):
+        if self.sample_text.edit_modified():
+            if not self._sync_sample:
+                self.fields['sample'].set(self.sample_text.get('1.0', 'end-1c'))
+            self.sample_text.edit_modified(False)
+
+    def changed(self, *_args):
+        value = self.fields['sample'].get()
+        if self.sample_text.get('1.0', 'end-1c') != value:
+            self._sync_sample = True
+            state = self.sample_text.cget('state')
+            self.sample_text.configure(state='normal')
+            self.sample_text.delete('1.0', 'end')
+            self.sample_text.insert('1.0', value)
+            self.sample_text.edit_modified(False)
+            self.sample_text.configure(state=state)
+            self._sync_sample = False
+        term = self.fields['term'].get().strip()
+        self.sample_text.tag_remove('term', '1.0', 'end')
+        if term:
+            start = '1.0'
+            while True:
+                start = self.sample_text.search(term, start, stopindex='end', exact=True)
+                if not start:
+                    break
+                end = f'{start}+{len(term)}c'
+                self.sample_text.tag_add('term', start, end)
+                start = end
+        if self.scope.get() == self.here_label and self.current_items:
+            try:
+                item = self.current_items[self.occurrence_position]
+                local = excerpt_span(item['context'], value, self.target_offset() - (item['offset']-item['context_offset']), len(term))
+                self.sample_text.tag_remove('term', '1.0', 'end')
+                self.sample_text.tag_add('term', f'1.0+{local}c', f'1.0+{local+len(term)}c')
+            except ValueError:
+                pass
+        offset = None
+        reading = ''
+        if self.current_items:
+            item = self.current_items[self.occurrence_position]
+            if value == item['context'] and term == item['term']:
+                offset = item.get('context_offset')
+                if crosses_known_word(value, offset, offset+len(term)):
+                    reading = '跨词片段'
+                if term in ('一行', '重重'):
+                    reading = reading or item['suggested_reading']
+        self.pinyin_text['term'].set(reading or contextual_pinyin(term, value, offset))
+        self.pinyin_text['replacement'].set(display_pinyin(self.fields['replacement'].get()))
+        self.target_caption.set(term + ('  ·  ' + self.pinyin_text['term'].get() if term else ''))
+        trimmed = bool(self.current_items and value != self.current_items[self.occurrence_position]['context'])
+        self.restore_sample_btn.grid() if trimmed else self.restore_sample_btn.grid_remove()
+        replacement = self.fields['replacement'].get().strip()
+        if self._loading:
+            return
+        signature = self.signature()
+        if signature != self._last_audio_signature:
+            # 仅更改替代词时，原句声音没有变化，不要求重复听原文。
+            if signature[2:] != self._last_audio_signature[2:]:
+                self.heard.discard(False)
+            self.heard.discard(True)
+        self._last_audio_signature = signature
+        match_key = (term, self.scope.get())
+        if match_key != self._last_match_key:
+            self._last_match_key = match_key
+            self.schedule_matches()
+        self.update_state()
+        self.schedule_sentence_preview()
+        self.schedule_autosave()
+
+    def ensure_single_scope(self, *_args):
+        if not self._loading and is_single_hanzi(self.fields['term'].get().strip()) and self.current_items:
+            self.scope.set(self.here_label)
+            self.status.set('单字纠音默认只改当前位置，不做全书替换。')
+
+    def update_editor_scrollbar(self, first, last):
+        self.editor_scrollbar.set(first, last)
+        if float(first) <= 0 and float(last) >= 1:
+            self.editor_scrollbar.grid_remove()
+        else:
+            self.editor_scrollbar.grid()
+
+    def layout_editor_body(self, _event=None):
+        self.editor_canvas.configure(scrollregion=self.editor_canvas.bbox('all'))
+        if not hasattr(self, 'scope_radios') or not hasattr(self, 'source_label'):
+            return
+        width = max(120, self.editor_body.winfo_width() - 24)
+        self.source_label.configure(wraplength=width)
+        self.target_label.configure(wraplength=max(100, width - (100 if self.restore_sample_btn.winfo_ismapped() else 0)))
+        required = self.scope_title.winfo_reqwidth() + 12 + sum(button.winfo_reqwidth()+8 for button in self.scope_radios)
+        for index, button in enumerate(self.scope_radios):
+            button.grid_configure(row=1 if width >= required else index+1,
+                                  column=index+1 if width >= required else 1,
+                                  pady=0 if width >= required else 2)
+
+    def update_state(self):
+        original = self.version.get() == 'original'
+        dirty = self.dirty()
+        item = self.current_items[self.occurrence_position] if self.current_items else None
+        error = self.input_error()
+        active = bool(item or self._library_rule_id or self.fields['term'].get() or not original)
+        self.version_tabs.grid() if active else self.version_tabs.grid_remove()
+        self.listen_frame.grid() if active else self.listen_frame.grid_remove()
+        self.scope_frame.grid() if active else self.scope_frame.grid_remove()
+        self.preview_bar.grid() if active else self.preview_bar.grid_remove()
+        self.listen_controls.grid() if active else self.listen_controls.grid_remove()
+        self.setup_frame.grid() if active and not original else self.setup_frame.grid_remove()
+        self.replacement_entry.configure(state='disabled' if original else 'normal')
+        for index in range(2):
+            state = 'normal' if active else 'disabled'
+            if self.version_tabs.tab(index, 'state') != state:
+                self.version_tabs.tab(index, state=state)
+        if active:
+            page = self.version_pages[0 if original else 1]
+            self.version_tabs.select(page)
+            if self.editor_panel.grid_info()['in'] != page:
+                self.editor_panel.grid_configure(in_=page)
+        self.refresh_reading_picker(original)
+        self.scope_combo.grid_remove()
+        self.local_scope_frame.grid_remove()
+        self.scope_impact_label.grid_remove()
+        self.select_phrase_btn.pack_forget()
+        self.next_word_btn.pack_forget()
+        self.save_btn.pack_forget()
+        self.discard_btn.pack_forget()
+        self.rebuild_btn.pack_forget()
+        self.candidate_btn.pack(side='left', padx=(6, 0)) if not original else self.candidate_btn.pack_forget()
+        if not self.busy:
+            self.original_btn.configure(state='normal' if self.fields['sample'].get().strip() else 'disabled')
+            self.candidate_btn.configure(state='normal' if not error else 'disabled')
+        _, saved, record = next(iter_location_details([item], self.rules, self.directory, self.confirmed)) if item else (None, ('原音', ''), None)
+        self.state.set(' · '.join(saved))
+        applied_scope = ''
+        if record and not record.get('occurrence'):
+            applied_scope = '当前沿用：' + ('本书相同词组' if record['book'] else '所有书籍')
+        if self.applied_scope_label.cget('text') != applied_scope:
+            self.applied_scope_label.configure(text=applied_scope)
+            self.applied_scope_label.grid() if applied_scope else self.applied_scope_label.grid_remove()
+        self.save_hint.set('尚未保存：' + error if error and dirty else '')
+        self.save_hint_label.grid() if self.save_hint.get() else self.save_hint_label.grid_remove()
+        self.delete_btn.configure(state='normal' if self.tree.selection() else 'disabled')
+        self.undo_delete_btn.configure(state='normal' if self._deleted_rules else 'disabled')
+        self.update_audio_summary()
+
+    def update_audio_summary(self):
+        current = self.current_items[self.occurrence_position] if self.current_items else None
+        ready = False
+        if current:
+            source = current['source']
+            review = self.current_chapter_review(source)
+            ready = review['ready'] and not self.dirty()
+            self.chapter_review_text.set(f"本章 {review['pending']} 处未审核" if review['pending'] else
+                ('本章核对项已就绪' if ready else '本章检查中或有未保存修改'))
+        else:
+            self.chapter_review_text.set('')
+        if self._update_jobs:
+            text = '正在汇总音频更新…'
+        elif self.updates_error:
+            text = '更新清单读取失败：' + self.updates_error
+        elif self.pending_chapters:
+            text = f'{len(self.pending_chapters)} 章音频待更新'
+        else:
+            text = '当前没有待更新的纠音修改' if self.has_existing_audio else ''
+        self.audio_update_text.set(text)
+        existing = bool(current and Path(build_output_path(self.output_directory, [current['source']], 1)).is_file())
+        self.audio_update_btn.configure(text='更新音频…' if existing or self.pending_chapters else '生成音频…',
+            default='active' if ready else 'normal', state='normal' if (current or self.pending_chapters)
+            and not self._update_jobs and not self.updates_error and not self.busy else 'disabled')
+        self.audio_update_btn.grid()
+        self.audio_update_bar.grid()
+
+    def current_chapter_review(self, source):
+        path = Path(self.directory) / source
+        try:
+            stat = path.stat()
+            stamp = stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+        except OSError:
+            stamp = None
+        panel = self.check_panel
+        scanned = panel.scanned and not panel.running and not panel.failed
+        inputs = (panel.groups, self.rules, self.confirmed, self.current_items, self.manual_panel.results)
+        key = (source, stamp, scanned)
+        cache = self._chapter_review_cache
+        if cache and cache[0] == key and all(a is b for a, b in zip(cache[1], inputs)):
+            return cache[2]
+        try:
+            raw_hash = text_hash(path.read_text(encoding='utf-8-sig')) if stamp is not None else None
+        except (OSError, UnicodeError):
+            raw_hash = None
+        review = chapter_review(panel.groups, source, self.rules, self.directory, self.confirmed,
+            extra=self.current_items + self.manual_panel.results, scanned=scanned, source_hash=raw_hash)
+        self._chapter_review_cache = key, inputs, review
+        return review
+
+    def finish_audio(self):
+        if not self.discard_or_save():
+            return
+        if self._update_jobs:
+            self.status.set('正在汇总本次修改，请稍后生成音频。')
+            return
+        if book_key(self.app.txt_dir.get()) != book_key(self.directory) or book_key(self.app.get_audio_output_dir()) != book_key(self.output_directory):
+            self.status.set('主界面已切换书籍或音频目录，请重新打开纠音窗口。')
+            return
+        if getattr(self.app, 'is_generating', False):
+            self.status.set('已有转换正在进行，请等待完成。')
+            return
+        from chapter_rebuild import build_rebuild_plan, RebuildChaptersDialog
+        self.explain_organized_audio()
+        try:
+            rules = resolve_rules(self.store.load(), '', self.directory)
+            pending = self.update_store.refresh_targets(self.directory, self.output_directory, rules) if self.update_store else {}
+            source = self.current_items[self.occurrence_position]['source'] if self.current_items else None
+            targets = audio_targets(self.directory, self.output_directory, pending, rules, source)
+            if not targets:
+                return
+            settings = (self.app.voice_var.get(), self.app.speed_var.get(), self.app.pitch_var.get(), self.app.volume_var.get())
+            plan = build_rebuild_plan(self.directory, self.output_directory, targets, rules, settings, from_changes=True,
+                                      qwen_options=self.app.current_qwen_options())
+            dialog = RebuildChaptersDialog(self.window, plan, self.app)
+            if getattr(dialog, 'location_result', None):
+                self.locate_audio_change(dialog.location_result)
+            elif dialog.result and self.app.start_generation(rebuild_plan=dialog.result):
+                self.close()
+        except (OSError, ValueError) as error:
+            self.status.set('无法准备音频：' + str(error))
+
+    def track_rule_change(self, before):
+        if not self.update_store or not self.has_existing_audio:
+            return
+        after = self.store.load()
+        self._update_jobs += 1
+        self.update_audio_summary()
+        future = self.app.correction_update_executor.submit(self.update_store.record_change,
+            self.directory, self.output_directory, before, after)
+        def completed(result):
+            try:
+                payload = result.result(), None
+            except Exception as error:
+                payload = {}, str(error)
+            self._events.put(('audio_updates', payload))
+        future.add_done_callback(completed)
+
+    def open_pending_audio(self, source=None):
+        if self.busy or self._update_jobs or self.updates_error:
+            self.status.set('请等待试听和章节统计完成后，再检查更新清单。')
+            return
+        if not self.discard_or_save() or self._update_jobs:
+            return
+        if book_key(self.app.txt_dir.get()) != book_key(self.directory) or book_key(self.app.get_audio_output_dir()) != book_key(self.output_directory):
+            self.status.set('主界面已切换书籍或音频目录，请重新打开当前书的纠音窗口。')
+            return
+        if getattr(self.app, 'is_generating', False):
+            self.status.set('已有转换正在进行，请等待完成或停止后更新。')
+            return
+        self.explain_organized_audio()
+        self.app.review_pending_audio(source=source, editor=self)
+
+    def explain_organized_audio(self):
+        option = getattr(self.app, 'merge_var', None)
+        if option is not None and option.get() and not getattr(self, '_organized_notice_shown', False):
+            from chapter_rebuild import ORGANIZED_AUDIO_NOTICE
+            messagebox.showinfo('纠音更新范围', ORGANIZED_AUDIO_NOTICE, parent=self.window)
+            self._organized_notice_shown = True
+
+    def locate_audio_change(self, change):
+        from pronunciation_check import literal_findings
+        try:
+            path = Path(self.directory) / change['source']
+            if path.is_symlink():
+                raise ValueError('章节已变为链接文件，请重新查找原文。')
+            raw = path.read_text(encoding='utf-8-sig')
+            if text_hash(raw) != change['raw_hash']:
+                raise ValueError('原文已变化，请重新查找；旧修改位置不会自动套用。')
+            matches = literal_findings(raw, change['term'], change['source'])
+            position = next((index for index, item in enumerate(matches) if item['offset'] == change['offset']), None)
+            if position is None:
+                raise ValueError('未找到原来的位置，请重新查找原文。')
+            if not self.discard_or_save():
+                return
+            if self._active_tab != str(self.manual_tab):
+                self._panel_drafts[self._active_tab] = self.capture_editor() if not self.dirty() else None
+            self._active_tab = str(self.manual_tab)
+            self.notebook.select(self.manual_tab)
+            self.manual_panel.show_chapter_matches(change['source'], change['term'], matches)
+            self.load_manual_locations(matches, position, panel=self.manual_panel)
+        except (OSError, ValueError) as error:
+            self.status.set('无法定位修改：' + str(error))
+
+    def schedule_matches(self):
+        self._count_revision += 1
+        if self._count_job is not None:
+            self.window.after_cancel(self._count_job)
+        self._count_job = self.window.after(500, self.preview_matches)
+
+    def library_click(self, event):
+        row = self.tree.identify_row(event.y)
+        if row and self.tree.identify_column(event.x) == '#0':
+            self.tree.selection_set(row)
+            self.toggle_rule(row)
+            return 'break'
+
+    def library_space(self, _event=None):
+        selected = self.tree.selection()
+        if selected:
+            self.toggle_rule(selected[0])
+        return 'break'
+
+    def toggle_rule(self, rule_id=None):
+        target = rule_id or self.current_id
+        if not target:
+            return
+        try:
+            before = self.store.load()
+            rule = dict(next(item for item in before if item['id'] == target))
+            rule['enabled'] = not rule['enabled']
+            if rule['enabled'] and not rule.get('occurrence') and shared_phrase_error(rule['term']):
+                raise ValueError(shared_phrase_error(rule['term']))
+            self.store.upsert(rule)
+            if getattr(self, 'update_store', None):
+                self.track_rule_change(before)
+            if target == self.current_id:
+                self._loading = True
+                self.enabled.set(rule['enabled'])
+                self._loading = False
+                # 只更新启用基线，保留其他未保存编辑。
+                if self._baseline is not None:
+                    baseline = list(self._baseline)
+                    baseline[-2 if hasattr(self, 'version') else -1] = rule['enabled']
+                    self._baseline = tuple(baseline)
+            self.refresh()
+            self.update_state()
+            action = '已启用' if rule['enabled'] else '已停用'
+            pending = '右侧修改尚未保存，可继续编辑或放弃修改。' if self.dirty() else '无需再点击保存。'
+            self.status.set(f"“{rule['term']}”{action}，已自动保存。{pending}")
+            self.schedule_sentence_preview()
+        except (OSError, ValueError, StopIteration) as error:
+            messagebox.showerror('无法修改词条', str(error), parent=self.window)
+
+    def delete_rule(self):
+        selected = self.tree.selection()
+        if not selected:
+            return
+        if self.busy:
+            self.stop_preview()
+            self.status.set('请等待试听停止后删除词条。')
+            return
+        identity = selected[0]
+        try:
+            before = self.store.load()
+            rule = next(item for item in before if item['id'] == identity)
+            deleting_current = identity == self.current_id
+            parent = getattr(self, 'library_window', self.window)
+            if not ask_delete_rule(parent, rule['term'], discard_edits=deleting_current and self.dirty(),
+                                   replacement=rule['replacement'], scope=correction_scope_label(rule)):
+                return
+            removed = self.store.delete(identity)
+            if getattr(self, 'update_store', None):
+                self.track_rule_change(before)
+            self._deleted_rules.append(removed)
+            if deleting_current:
+                self.reset_form()
+            self.refresh()
+            self.update_state()
+            self.schedule_sentence_preview()
+            self.status.set(f"已删除“{removed['term']}”。可在本窗口点击“撤销删除”；已有音频保持原样。")
+        except (OSError, ValueError, StopIteration) as error:
+            self.status.set('无法删除词条：' + str(error))
+
+    def undo_delete(self):
+        if not self._deleted_rules:
+            return
+        rule = self._deleted_rules[-1]
+        try:
+            before = self.store.load()
+            self.store.restore(rule)
+            if getattr(self, 'update_store', None):
+                self.track_rule_change(before)
+            self._deleted_rules.pop()
+            self.refresh()
+            if not self.dirty() and not self.busy and not self.current_id:
+                self.load_rule(rule)
+                self.tree.selection_set(rule['id'])
+            self.update_state()
+            self.schedule_sentence_preview()
+            self.status.set(f"已恢复“{rule['term']}”，保留删除前的启用状态和范围。")
+        except (OSError, ValueError) as error:
+            self.status.set('无法撤销删除：' + str(error))
+
+    def discard_edits(self):
+        if self.busy:
+            self.stop_preview()
+            self.status.set('请等待试听停止后放弃修改。')
+            return
+        identity = self.current_id
+        try:
+            rule = next((item for item in self.store.load() if item['id'] == identity), None)
+            current = self.current_items[self.occurrence_position] if self.current_items else None
+            prefer = (current['source'], current['offset']) if current else None
+            if rule:
+                self.load_rule(rule, prefer)
+            else:
+                self.reset_form()
+            self.status.set('已放弃未保存的修改；词条的启用／停用状态保持不变。')
+        except (OSError, ValueError) as error:
+            self.status.set('无法恢复词条：' + str(error))
+
+    def refresh(self, update_readings=True):
+        previous = {rule['id']: rule for rule in self.rules}
+        self.rules = self.store.load()
+        selected = self.tree.selection()
+        self._selection_guard = True
+        visible = correction_library_rules(self.rules, self.directory)
+        identities = [rule['id'] for rule in visible]
+        existing = set(self.tree.get_children())
+        removed = existing.difference(identities)
+        if removed:
+            self.tree.delete(*removed)
+        for rule in visible:
+            identity = rule['id']
+            if identity in existing and previous.get(identity) == rule:
+                continue
+            if rule.get('use_original'):
+                reading = original_reference_pinyin(rule['term'], rule['sample'])
+                pronunciation = f'原音 · {reading}' if reading else '原音'
+            else:
+                reading = display_pinyin(rule['replacement'])
+                pronunciation = f"{rule['replacement']} · {reading}" if reading else rule['replacement']
+            image = self.app.checkbox_checked_image if rule['enabled'] else self.app.checkbox_unchecked_image
+            values = (rule['term'], pronunciation, '仅此处' if rule.get('occurrence') else correction_scope_label(rule), origin_label(rule))
+            if identity in existing:
+                self.tree.item(identity, image=image, values=values)
+            else:
+                self.tree.insert('', 'end', iid=identity, image=image, values=values)
+        if tuple(identities) != self.tree.get_children():
+            self.tree.set_children('', *identities)
+        restore = selected[0] if selected else self._library_rule_id
+        if restore and self.tree.exists(restore):
+            self.tree.selection_set(restore)
+        self._selection_guard = False
+        if update_readings:
+            self.refresh_reading_results()
+        if self._library_rule_id and not self.dirty():
+            rule = next((rule for rule in self.rules if rule['id'] == self._library_rule_id), None)
+            if rule:
+                current = self.current_items[self.occurrence_position] if self.current_items else None
+                prefer = (current['source'], self.target_offset()) if current else None
+                self.request_library_locations(rule, prefer)
+
+    def refresh_reading_results(self):
+        """保存已完成。计算列表的新状态，Tk 控件只在界面线程更新。"""
+        from pronunciation_scan_dialog import prepare_book_review
+        from pronunciation_preflight import pending_auditions
+
+        groups, results = self.check_panel.groups, self.manual_panel.results
+        rules, directory, confirmed = self.rules, self.directory, self.confirmed
+        preflight = getattr(self.app, 'pronunciation_preflight', None)
+        home = None
+        if preflight is not None and preflight.directory == book_key(directory) and not preflight.running and not preflight.error:
+            home = preflight.revision, preflight.groups
+        size = sum(map(len, groups)) + len(results) + (sum(map(len, home[1])) if home else 0)
+
+        def compute():
+            book_review = prepare_book_review(groups, rules, directory, confirmed)
+            readings = location_details(results, rules, directory, confirmed)
+            count = len(pending_auditions(home[1], rules, directory, confirmed)) if home else None
+            return book_review, readings, count
+
+        def apply(prepared):
+            book_review, readings, count = prepared
+            if self.window.winfo_exists():
+                if groups is self.check_panel.groups:
+                    self.check_panel.refresh_review(sync_editor=False, prepared=book_review)
+                if results is self.manual_panel.results:
+                    self.manual_panel.refresh_status(readings)
+            if (home and home[0] == preflight.revision and getattr(self.app, 'pronunciation_dialog', self) is self):
+                preflight.update_button(count=count)
+
+        # 小列表直接更新。长书只提交最新一轮后台计算。
+        if size <= 100 and self._review_future is None:
+            apply(compute())
+            return
+
+        if self.current_items and results:
+            item = self.current_items[self.occurrence_position]
+            index = next((i for i, result in enumerate(results) if result['review_id'] == item['review_id']), None)
+            if index is not None:
+                self.manual_panel.refresh_status(location_details([results[index]], rules, directory, confirmed), [index])
+        if self._review_executor is None:
+            self._review_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='reading-results')
+        if self._review_future is not None:
+            self._review_future.cancel()
+        self._review_future = self._review_executor.submit(compute)
+        self._apply_reading_results = apply
+        if self._review_job is None:
+            self._review_job = self.app.root.after(40, self.poll_reading_results)
+
+    def poll_reading_results(self):
+        self._review_job = None
+        future = self._review_future
+        if not future.done():
+            self._review_job = self.app.root.after(40, self.poll_reading_results)
+            return
+        self._review_future = None
+        apply = self._apply_reading_results
+        self._apply_reading_results = None
+        try:
+            apply(future.result())
+        except Exception as error:
+            if self.window.winfo_exists():
+                self.status.set('纠音已保存，核对列表刷新失败：' + str(error))
+
+    def new(self):
+        if not self.discard_or_save():
+            return False
+        self.notebook.select(self.manual_tab)
+        self._active_tab = str(self.manual_tab)
+        self.reset_form()
+        self.version.set('corrected')
+        self._baseline = self.form_state()
+        self.update_state()
+        self.notebook.select(self.manual_tab)
+        self.manual_panel.entry.focus_set()
+        return True
+
+    def reset_form(self):
+        self.cancel_autosave()
+        self._loading = True
+        self._source_panel = None
+        self.clear_library_selection()
+        self.current_id = None
+        self._library_rule_id = None
+        self._selected_target = None
+        self._location_revision += 1
+        self.review_text.set('')
+        self.current_items = []
+        self.current_group = None
+        self.clear_check_selection()
+        self.source_text.set('查找后选择一处原文，或手动填写例句。')
+        self.update_occurrence_controls()
+        self.validated_signature = None
+        for variable in self.fields.values():
+            variable.set('')
+        self.scope.set(self.book_label)
+        self.enabled.set(True)
+        self.version.set('original')
+        self.heard.clear()
+        self._loading = False
+        self._last_audio_signature = self.signature()
+        self._baseline = self.form_state()
+        self.update_state()
+        self.schedule_matches()
+
+    def open_library_row(self, event):
+        identity = self.tree.identify_row(event.y)
+        if identity and self.tree.identify_column(event.x) != '#0':
+            self.tree.selection_set(identity)
+            self.select()
+
+    def select(self, _event=None):
+        if self._selection_guard:
+            return
+        ids = self.tree.selection()
+        if not ids:
+            return
+        target = ids[0]
+        if target == self.current_id and target == self._library_rule_id:
+            self.library_window.withdraw()
+            self.window.lift()
+            return
+        if not self.discard_or_save():
+            if self.current_id and self.tree.exists(self.current_id):
+                self.tree.selection_set(self.current_id)
+            return
+        rule = next((rule for rule in self.rules if rule['id'] == target), None)
+        if rule is None:
+            return
+        self.load_rule(rule)
+        self.library_window.withdraw()
+        self.window.lift()
+
+    def load_rule(self, rule, prefer=None):
+        self.cancel_autosave()
+        self.notebook.select(self.manual_tab)
+        self._active_tab = str(self.manual_tab)
+        self._loading = True
+        self._source_panel = self.manual_panel
+        self.manual_panel.close()
+        self.manual_panel.revision += 1
+        self.manual_panel.query.set(rule['term'])
+        self.manual_panel.show_results([])
+        self.manual_panel.clear_selection()
+        self._library_rule_id = rule['id']
+        self._selected_target = None
+        self.current_items = []
+        self.review_text.set('')
+        self.current_group = None
+        self.clear_check_selection()
+        self.source_text.set('词库例句 · 保存规则可在之后的转换中复用。')
+        self.update_occurrence_controls()
+        self.current_id = rule['id']
+        for key, value in self.fields.items():
+            value.set(rule[key])
+        if rule.get('use_original'):
+            self.fields['replacement'].set(rule.get('alternative', ''))
+        self.scope.set(self.here_label if rule.get('occurrence') else self.book_label if rule['book'] else '所有书籍')
+        # 词条中的旧音色仅作记录，试听始终读取主界面设置。
+        self.enabled.set(rule['enabled'])
+        self.version.set('corrected' if not rule.get('use_original') else 'original')
+        self.validated_signature = self.signature()
+        self.heard.clear()
+        self._loading = False
+        self._last_audio_signature = self.signature()
+        self._baseline = self.form_state()
+        self.status.set('')
+        self.update_state()
+        self.schedule_matches()
+        self.request_library_locations(rule, prefer)
+
+    def target_offset(self):
+        if not self.current_items:
+            raise ValueError('请先从本书原句中选中要纠正的位置。')
+        item = self.current_items[self.occurrence_position]
+        sample = item['context']
+        term = self.fields['term'].get().strip()
+        if self._selected_target and self._selected_target['source'] == item['source'] and self._selected_target['term'] == term:
+            return self._selected_target['offset']
+        base = item['offset'] - item['context_offset']
+        hits, start = [], 0
+        while term and (start := sample.find(term, start)) >= 0:
+            if start < item['context_offset'] + len(item['term']) and start + len(term) > item['context_offset']:
+                hits.append(base+start)
+            start += len(term)
+        if len(hits) != 1:
+            raise ValueError('请在原句里选中要修改的那一个字，再点“使用纠音”。')
+        return hits[0]
+
+    def draft_rule(self):
+        rule = {key: value.get().strip() for key, value in self.fields.items()}
+        rule.update(id=self.current_id or 'draft', voice=VOICE_MAPPING.get(self.voice.get(), self.voice.get()),
+                    book=book_key(self.directory) if self.scope.get() != '所有书籍' else '',
+                    enabled=self.enabled.get(), reading=display_pinyin(rule['replacement']),
+                    validation=f'手动保存，{date.today().isoformat()}；不代表发音已验证')
+        old = next((item for item in self.rules if item['id'] == self.current_id), None)
+        if old and old.get('origin'):
+            rule['origin'] = deepcopy(old['origin'])
+        if self.current_items:
+            item = self.current_items[self.occurrence_position]
+            rule['sample'] = item['context']
+            if 'source_hash' in item:
+                rule.setdefault('origin', origin_for(item, self.directory, self.target_offset()))
+        if self.scope.get() == self.here_label:
+            old = next((item for item in self.rules if item['id'] == self.current_id), None)
+            if not rule['enabled'] and old and old['term'] == rule['term'] and old.get('occurrence'):
+                # 停用词条只编辑读法时保留原有绑定，不要求先启用或重新读取正文。
+                rule['occurrence'] = dict(old['occurrence'])
+                return rule
+            item = self.current_items[self.occurrence_position] if self.current_items else None
+            if not item:
+                raise ValueError('“仅此处”需要先定位本书原句。')
+            rule['occurrence'] = make_occurrence(self.directory, item['source'], self.target_offset(), rule['term'])
+            if item.get('source_hash') and rule['occurrence']['raw_hash'] != item['source_hash']:
+                raise ValueError('原文已变化，请重新查找这一处。')
+        return rule
+
+    def preview_rules(self):
+        rules = list(self.rules)
+        if self.fields['term'].get().strip() and self.fields['replacement'].get().strip():
+            draft = self.draft_rule()
+            if hasattr(self, 'version'):
+                draft['enabled'] = True  # 两版试听独立于最终选择，可比较尚未采用的读法。
+            rules = [rule for rule in rules if rule['id'] != self.current_id and rule_key(rule) != rule_key(draft)] + [draft]
+        return resolve_rules(rules, '', self.directory)
+
+    def compose_sentence(self):
+        rules = self.preview_rules()
+        item = self.preview_finding() if self.current_items else None
+        return sentence_preview(self.fields['sample'].get(), rules, self.directory, item)
+
+    def schedule_sentence_preview(self):
+        if self._sentence_job is not None:
+            self.window.after_cancel(self._sentence_job)
+        self._sentence_job = self.window.after(250, self.show_sentence_effects)
+
+    def show_sentence_effects(self):
+        self._sentence_job = None
+        try:
+            _, _, effects = self.compose_sentence()
+            words = list(dict.fromkeys(f"{rule['term']}→{rule['replacement']}" for rule in effects))
+            pending = '（含未保存修改）' if self.dirty() else ''
+            self.sentence_effect_text.set(f'本句 {len(effects)} 处纠音{pending}：' + '；'.join(words) if effects else '本句暂无纠音；可继续选中文字添加。')
+        except (OSError, UnicodeError, ValueError) as error:
+            self.sentence_effect_text.set(str(error))
+
+    def request_library_locations(self, rule, prefer=None):
+        self._location_revision += 1
+        revision, identity = self._location_revision, rule['id']
+        self._preferred_location = prefer
+        directory, rules = self.directory, list(self.rules)
+        self.current_items = []
+        self.update_occurrence_controls()
+        self.rebuild_btn.configure(state='disabled')
+        if not directory or not Path(directory).is_dir():
+            self.source_text.set('主界面选择 TXT 目录后，可查看本书匹配位置。')
+            return
+        self.source_text.set('正在查找已保存词条在本书的位置…')
+        self.match_text.set('正在查找当前书的词组匹配…')
+        def worker():
+            try:
+                items, error = find_rule_locations(directory, rules, identity, include_disabled=True), None
+            except (OSError, UnicodeError, ValueError) as exc:
+                items, error = [], str(exc)
+            self._events.put(('locations', (revision, identity, items, error)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def open_chapter_rebuild(self):
+        if self.busy or self.dirty() or not self._library_rule_id or not self.enabled.get():
+            self.status.set('请先停止试听、保存修改并启用词条，再查看重做章节。')
+            return
+        if getattr(self.app, 'is_generating', False):
+            self.status.set('已有转换正在进行，请等待完成或停止后重做。')
+            return
+        if book_key(self.app.txt_dir.get()) != book_key(self.directory):
+            self.status.set('主界面已切换书籍，请重新打开当前书的纠音词库。')
+            return
+        from chapter_rebuild import build_rebuild_plan, RebuildChaptersDialog, UnsupportedAudioLayout
+        self.explain_organized_audio()
+        try:
+            rules = resolve_rules(self.store.load(), '', self.directory)
+            locations = find_rule_locations(self.directory, rules, self._library_rule_id)
+            settings = (self.app.voice_var.get(), self.app.speed_var.get(), self.app.pitch_var.get(), self.app.volume_var.get())
+            plan = build_rebuild_plan(self.directory, self.app.get_audio_output_dir(), locations, rules, settings,
+                                      qwen_options=self.app.current_qwen_options())
+            dialog = RebuildChaptersDialog(self.window, plan, self.app)
+            if dialog.location_result:
+                self.locate_audio_change(dialog.location_result)
+            elif dialog.result and self.app.start_generation(rebuild_plan=dialog.result):
+                self.close()
+        except UnsupportedAudioLayout as error:
+            messagebox.showinfo('暂不支持更新此音频', str(error) + '\n纠音已保存，已有 MP3 未改变。', parent=self.window)
+            self.status.set(str(error))
+        except (OSError, UnicodeError, ValueError) as error:
+            self.status.set('无法准备章节重做：' + str(error))
+
+    def stop_preview(self):
+        self._cancel.set()
+        self.status.set('正在停止试听…')
+
+    def preview(self, candidate):
+        if self.busy:
+            if candidate == self.active_preview:
+                self.stop_preview()
+            return
+        term, replacement, sample, voice = self.signature()[:4]
+        error = preview_input_error(term, replacement, sample, False)
+        if error:
+            self.status.set(error)
+            return
+        signature = self.signature() if candidate else self.signature()[2:]
+        try:
+            qwen_options = self.app.current_qwen_options() if hasattr(self.app, 'current_qwen_options') else None
+            item = self.preview_finding() if self.current_items else None
+            rules = self.preview_rules() if candidate else []
+            audition_text = self.fields['sample'].get()
+            original, corrected, effects = sentence_preview(audition_text, rules, self.directory, item)
+            if candidate and not effects:
+                self.status.set('本句暂无可试听的纠音，请先填写替代文字或添加词条。')
+                return
+            text = corrected if candidate else original
+        except (OSError, UnicodeError, ValueError) as error:
+            self.status.set('无法试听：' + str(error))
+            return
+        settings = (VOICE_MAPPING.get(voice, voice), self.app.speed_var.get(), self.app.pitch_var.get(), self.app.volume_var.get())
+        self.busy = True
+        self.active_preview = candidate
+        self._cancel.clear()
+        self.original_btn.configure(text='停止原文' if not candidate else '试听原文', state='normal' if not candidate else 'disabled')
+        self.candidate_btn.configure(text='停止纠音' if candidate else '试听纠音', state='normal' if candidate else 'disabled')
+        self.status.set('正在生成纠音版…' if candidate else '正在生成原文版…')
+        self.update_state()
+
+        def worker():
+            error = None
+            try:
+                with tempfile.TemporaryDirectory(prefix='reading-preview-') as folder:
+                    path = Path(folder) / 'preview.mp3'
+                    if qwen_options is not None:
+                        self.app.synthesize_selected(text, *settings, str(path), total_timeout=35,
+                                                     cancel_event=self._cancel, qwen_options=qwen_options)
+                    else:
+                        self.app.edge.text_to_speech(text, *settings, str(path), total_timeout=35, cancel_event=self._cancel)
+                    if self._cancel.is_set():
+                        raise TTSRequestStopped('试听已停止')
+                    if platform.system() != 'Darwin':
+                        raise RuntimeError('当前对照试听播放支持 macOS')
+                    self._events.put(('status', '正在播放纠音版…' if candidate else '正在播放原文版…'))
+                    process = subprocess.Popen(['afplay', str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    try:
+                        while process.poll() is None:
+                            if self._cancel.wait(0.05):
+                                raise TTSRequestStopped('试听已停止')
+                        if process.returncode:
+                            raise RuntimeError('音频播放失败')
+                    finally:
+                        if process.poll() is None:
+                            process.terminate()
+                            process.wait()
+            except Exception as exc:
+                error = f'{type(exc).__name__}: {str(exc).split("url=")[0]}'
+            self._events.put(('preview_done', (signature, candidate, error)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def poll_events(self):
+        try:
+            while True:
+                kind, payload = self._events.get_nowait()
+                if kind == 'status':
+                    self.status.set(payload)
+                elif kind == 'matches':
+                    revision, result = payload
+                    if revision == self._count_revision and not self._library_rule_id:
+                        self.match_text.set(result)
+                elif kind == 'locations':
+                    revision, identity, items, error = payload
+                    if revision != self._location_revision or identity != self._library_rule_id:
+                        continue
+                    self.current_items = items
+                    self.manual_panel.show_results(items)
+                    self.manual_panel.status.set(f'记录适用位置：{len(items)} 处')
+                    self.occurrence_position = next((index for index, item in enumerate(items)
+                                                    if self._preferred_location == (item['source'], item['offset'])), 0)
+                    if error:
+                        self.source_text.set('查找位置失败：' + error)
+                        self.match_text.set('匹配位置未能读取，请重新选择词条重试。')
+                    elif items:
+                        if not self.dirty():
+                            item = items[self.occurrence_position]
+                            actual = location_states([item], self.rules, self.directory, self.confirmed)[item['review_id']]
+                            current = next((rule for rule in self.rules if rule['id'] == identity), {})
+                            self._loading = True
+                            self.version.set('original' if current.get('use_original') else 'corrected')
+                            if current.get('use_original') and actual == '已设纠音':
+                                active = next((rule for _, _, rule in matches_at(item, resolve_rules(self.rules, '', self.directory))
+                                               if rule['enabled'] and not rule.get('use_original')), None)
+                                if active:
+                                    self.fields['replacement'].set(active['replacement'])
+                            self._loading = False
+                            self._baseline = self.form_state()
+                        self.render_occurrence()
+                        count = f'本书匹配 {len({item["source"] for item in items})} 章、{len(items)} 处。'
+                        self.match_text.set(count + ('可查看对应章节并选择重做。' if self.enabled.get() else '词条已停用，仅供查看，不参与转换。'))
+                    else:
+                        current = next((rule for rule in self.rules if rule['id'] == identity), {})
+                        self.source_text.set('这条局部纠音的位置已变化或被其他词条覆盖，请重新定位或删除旧词条。' if current.get('occurrence') else '本书没有此词条的有效匹配；可能被本书或更长词条覆盖。')
+                        self.match_text.set('本书匹配 0 处。')
+                    self.update_state()
+                elif kind == 'audio_updates':
+                    pending, error = payload
+                    self._update_jobs = max(0, self._update_jobs - 1)
+                    if not error:
+                        self.pending_chapters = pending
+                    self.updates_error = error or ''
+                    self.update_audio_summary()
+                elif kind == 'preview_done':
+                    signature, candidate, error = payload
+                    self.busy = False
+                    self.active_preview = None
+                    self.original_btn.configure(text='试听原文', state='normal')
+                    self.candidate_btn.configure(text='试听纠音', state='normal')
+                    if self._cancel.is_set():
+                        self.status.set('试听已停止。')
+                    elif error:
+                        self.status.set('试听失败：' + error)
+                    elif (self.signature() if candidate else self.signature()[2:]) == signature:
+                        self.heard.add(candidate)
+                        self.status.set('播放完成。')
+                    else:
+                        self.status.set('输入已变化，请重新试听。')
+                    self.update_state()
+        except queue.Empty:
+            pass
+        if self.update_store and not self._update_jobs:
+            try:
+                stamp = self.update_store.path.stat().st_mtime_ns if self.update_store.path.exists() else None
+                if stamp != self._update_stamp:
+                    self._update_stamp = stamp
+                    self.pending_chapters = self.update_store.pending(self.directory, self.output_directory)
+                    self.updates_error = ''
+                    self.update_audio_summary()
+            except (OSError, ValueError) as error:
+                self.updates_error = str(error)
+                self.update_audio_summary()
+        self._poll_job = self.window.after(100, self.poll_events)
+
+    def preview_matches(self):
+        self._count_job = None
+        self._count_revision += 1
+        if self._library_rule_id:
+            return
+        term = self.fields['term'].get().strip()
+        if not term or not self.directory or not Path(self.directory).is_dir():
+            self.match_text.set('请填写原词，并在主窗口选择有效的 TXT 目录。')
+            return
+        if self.scope.get() == self.here_label:
+            try:
+                self.target_offset()
+                item = self.current_items[self.occurrence_position]
+                self.match_text.set(f"仅修改 {item['source']} 第 {item['line']} 行选中的这一处。")
+            except ValueError as error:
+                self.match_text.set(str(error))
+            return
+        revision = self._count_revision
+        generic = self.scope.get() == '所有书籍'
+        self.match_text.set('正在检查当前书…')
+        def worker():
+            try:
+                files, hits = count_rule_matches(self.directory, term)
+                result = f'当前书有 {files} 个章节、{hits} 处字面匹配（不只当前原句）。' + ('通用词条也会用于其他书籍。' if generic else '')
+            except (OSError, UnicodeError) as error:
+                result = '范围检查失败：' + str(error)
+            self._events.put(('matches', (revision, result)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def save(self, advance=False, preserve_location=False):
+        if self.busy:
+            self.stop_preview()
+        if self.scope.get() != '所有书籍' and not self.directory:
+            self.status.set('请先在主窗口选择 TXT 目录。')
+            return False
+        try:
+            error = correction_input_error(self.fields['term'].get().strip(), self.fields['replacement'].get().strip())
+            if error:
+                raise ValueError(error)
+            rule = self.draft_rule()
+            if rule['enabled'] and not rule.get('occurrence') and shared_phrase_error(rule['term']):
+                raise ValueError(shared_phrase_error(rule['term']))
+            rule['id'] = self.current_id or ''
+            stored = self.store.load()
+            target = next((item for item in stored if rule_key(item) == rule_key(rule)), None)
+            if target and target['id'] != self.current_id:
+                if target['replacement'] != rule['replacement'] or target['enabled'] != rule['enabled']:
+                    raise ValueError('该范围已有不同读法，请在纠音记录中编辑它。')
+                rule['id'] = target['id']
+                if target.get('origin'):
+                    rule['origin'] = target['origin']
+            self.current_id = self.store.upsert(rule, replacing=self.current_id)
+            if getattr(self, 'update_store', None):
+                self.track_rule_change(stored)
+            if self.current_items and not preserve_location:
+                self._library_rule_id = self.current_id
+                self.current_group = None
+                self.clear_check_selection()
+            self.validated_signature = self.signature()
+            self._baseline = self.form_state()
+            self.refresh()
+            self.update_state()
+            self.schedule_sentence_preview()
+            self.status.set('' if rule['enabled'] else '此词条已停用。')
+            return True
+        except (OSError, UnicodeError, ValueError) as error:
+            self.status.set('无法保存：' + str(error))
+            return False
+
+    def confirm_choice(self):
+        if self.version.get() == 'corrected' and self._library_rule_id and not self.enabled.get():
+            return self.save()
+        item = self.current_items[self.occurrence_position] if self.current_items else None
+        try:
+            if item:
+                validate_finding(self.directory, item)
+                self.preview_finding()
+            if self.version.get() == 'corrected':
+                if not self._library_rule_id:
+                    self.enabled.set(True)
+                if not self.save(preserve_location=bool(item)):
+                    return False
+            else:
+                if not item and not self._library_rule_id:
+                    raise ValueError('请先选择一处原文。')
+                before = self.store.load()
+                if item:
+                    rule = original_choice_rule(self.directory, item, before,
+                        self.fields['term'].get().strip(), self.target_offset(), self.voice.get())
+                    rule['origin'] = origin_for(item, self.directory, self.target_offset())
+                else:
+                    old = next(rule for rule in before if rule['id'] == self._library_rule_id)
+                    rule = dict(old, replacement=old['term'], use_original=True)
+                previous = next((old for old in before if old['id'] == self.current_id), None)
+                if previous and previous.get('origin'):
+                    rule['origin'] = previous['origin']
+                if self._library_rule_id:
+                    rule['enabled'] = self.enabled.get()
+                if self.scope.get() != self.here_label:
+                    error = shared_phrase_error(rule['term'])
+                    if error:
+                        raise ValueError(error)
+                    rule.pop('occurrence', None)
+                    rule['book'] = '' if self.scope.get() == '所有书籍' else book_key(self.directory)
+                rule['id'] = self.current_id or rule['id']
+                target = next((old for old in before if rule_key(old) == rule_key(rule)), None)
+                if target and target['id'] != rule['id']:
+                    if target['replacement'] != rule['replacement'] or target['enabled'] != rule['enabled']:
+                        raise ValueError('该范围已有不同读法，请在纠音记录中编辑它。')
+                    rule['id'] = target['id']
+                    if target.get('origin'):
+                        rule['origin'] = target['origin']
+                self.current_id = self.store.upsert(rule, replacing=self.current_id)
+                self._loading = True
+                self.fields['replacement'].set(rule.get('alternative', ''))
+                self._loading = False
+                self._baseline = self.form_state()
+                self.track_rule_change(before)
+                self.refresh()
+            self._baseline = self.form_state()
+            if item and self._source_panel:
+                self._source_panel.reflect(item)
+            self.update_state()
+            self.status.set('已自动保存')
+            return True
+        except (OSError, ValueError) as error:
+            self._loading = False
+            self.status.set('未保存：' + str(error))
+            return False
+
+    def remember_phrase(self):
+        if hasattr(self, 'version') and self.version.get() == 'original':
+            self.status.set('请选择纠音读法后再记住搭配。')
+            return
+        if self.busy or self.dirty() or not self.current_items or not self.current_id:
+            self.status.set('请先保存这处纠音，再选择要记住的完整搭配。')
+            return
+        item = self.current_items[self.occurrence_position]
+        try:
+            target = self.target_offset()
+            phrase = self.fields['term'].get().strip()
+            offset = target
+            try:
+                selection = self.sample_text.get('sel.first', 'sel.last')
+                selected = selection.strip()
+                start = len(self.sample_text.get('1.0', 'sel.first')) + len(selection)-len(selection.lstrip())
+                original_start = source_span(item['context'], self.fields['sample'].get(), start, len(selected),
+                    item['context_offset'], len(item['term']))
+                absolute = item['offset']-item['context_offset']+original_start
+                if absolute <= target and absolute+len(selected) >= target+len(phrase):
+                    phrase, offset = selected, absolute
+            except tk.TclError:
+                pass
+            if len(phrase) < 2 or len(phrase) > 80 or '\n' in phrase:
+                self.status.set('先在原句中选中完整搭配（例如“投降”），再点“复用这个搭配”。单字仍只用于当前位置。')
+                return
+            if shared_phrase_error(phrase):
+                self.status.set(shared_phrase_error(phrase))
+                return
+            local = target-offset
+            term = self.fields['term'].get().strip()
+            replacement = phrase[:local] + self.fields['replacement'].get().strip() + phrase[local+len(term):]
+            existing = next((rule for rule in self.rules if not rule.get('occurrence') and rule['book'] == book_key(self.directory) and rule['term'] == phrase), None)
+            if existing:
+                self.status.set('本书已有这个搭配词条，可在“我的词库”编辑；当前这处纠音仍独立保留，不重复创建。')
+                return
+            self._loading = True
+            self.current_items = [dict(item, term=phrase, offset=offset, context_offset=item['context_offset']+offset-item['offset'])]
+            self.occurrence_position = 0
+            self._selected_target = dict(source=item['source'], offset=offset, term=phrase)
+            self.fields['term'].set(phrase)
+            self.fields['replacement'].set(replacement)
+            self.scope.set(self.book_label)
+            self._loading = False
+            self.update_occurrence_controls()
+            self.update_state()
+            self.schedule_sentence_preview()
+            self.status.set('已准备记住这个搭配，默认用于本书相同词组。试听并保存后生效；放弃修改会保留原来的局部纠音。')
+        except (OSError, ValueError) as error:
+            self._loading = False
+            self.status.set('无法准备搭配词条：' + str(error))
+
+    def clear_check_selection(self):
+        self.check_panel.chosen = None
+        selected = self.check_panel.listing.selection()
+        if selected:
+            self.check_panel.listing.selection_remove(*selected)
+
+    def clear_library_selection(self):
+        selected = self.tree.selection()
+        if selected:
+            self.tree.selection_remove(*selected)
+
+    def scan_book(self):
+        if self._auto_job is not None:
+            self.window.after_cancel(self._auto_job)
+            self._auto_job = None
+        if not self.directory or not Path(self.directory).is_dir():
+            self.status.set('请先在主窗口选择有效的 TXT 目录。')
+            return
+        self.notebook.select(self.check_tab)
+        self.check_panel.scan()
+
+    def load_manual_locations(self, items, position=0, panel=None):
+        if not items or not self.discard_or_save():
+            return False
+        self.cancel_autosave()
+        self._loading = True
+        self._source_panel = panel
+        self._library_rule_id = None
+        self._location_revision += 1
+        self.clear_library_selection()
+        self.clear_check_selection()
+        self.current_items = list(items)
+        self.current_group = items[position]['term'] if panel is self.check_panel else None
+        self.occurrence_position = position
+        self.set_finding_rule(items[position])
+        self.render_occurrence()
+        self._loading = False
+        self._last_audio_signature = self.signature()
+        self._baseline = self.form_state()
+        self.update_state()
+        self.schedule_matches()
+        self.status.set('')
+        return True
+
+    def load_findings(self, items):
+        if not items:
+            return False
+        key = items[0]['term']
+        if key == self.current_group:
+            clean = not self.dirty()
+            current = self.current_items[self.occurrence_position]['review_id'] if self.current_items else None
+            if not clean and self.scope.get() == self.here_label and not any(item['review_id'] == current for item in items):
+                if not self.discard_or_save():
+                    return False
+                # 保存会异步刷新词库位置；这里继续执行用户的切换，旧结果不能再覆盖编辑区。
+                self._library_rule_id = None
+                self._location_revision += 1
+                self.clear_library_selection()
+                self.current_group = key
+                clean = True
+            self.current_items = items
+            self.occurrence_position = next((pos for pos, item in enumerate(items) if item['review_id'] == current), min(self.occurrence_position, len(items) - 1))
+            if clean:
+                self._loading = True
+                self.set_finding_rule(items[self.occurrence_position])
+            self.render_occurrence()
+            if clean:
+                self._loading = False
+                self._baseline = self.form_state()
+                self.update_state()
+            return True
+        if not self.discard_or_save():
+            return False
+        self._library_rule_id = None
+        self._location_revision += 1
+        self.clear_library_selection()
+        self._loading = True
+        self.current_items = items
+        self.current_group = key
+        self.occurrence_position = 0
+        rule = self.set_finding_rule(items[0])
+        self.render_occurrence()
+        self._loading = False
+        self._last_audio_signature = self.signature()
+        self._baseline = self.form_state()
+        self.update_state()
+        self.schedule_matches()
+        self.status.set('已有规则已带入，可逐处试听核对。' if rule else '可先听原文，再填写替代文字；不会自动认定读错。')
+        return True
+
+    def set_finding_rule(self, finding):
+        applicable = resolve_rules(self.rules, '', self.directory)
+        start = finding['context_offset']
+        matches = rule_matches(finding['context'], applicable, finding['source'], finding.get('source_hash'),
+            finding['offset']-start, coordinates='raw')
+        rule = covering_record(finding, applicable)
+        positioned = bool(getattr(self, '_source_panel', None))
+        self.current_id = rule['id'] if rule else None
+        if positioned and rule and not rule.get('occurrence'):
+            self.current_id = None  # 浏览位置时不把共享词条改绑为局部规则。
+        self.fields['term'].set(rule['term'] if rule else finding['term'])
+        self.fields['replacement'].set(rule.get('alternative', '') if rule and rule.get('use_original') else rule['replacement'] if rule else '')
+        if not rule:
+            # 较长搜索词内部已有纠音时，带入完整目标的有效读法，不改写较短旧记录。
+            inside = [(a, b, r) for a, b, r in matches if r['enabled'] and not r.get('use_original')
+                      and start <= a and b <= start + len(finding['term'])]
+            if inside:
+                text, cursor = '', start
+                for a, b, r in inside:
+                    text += finding['context'][cursor:a] + r['replacement']
+                    cursor = b
+                self.fields['replacement'].set(text + finding['context'][cursor:start+len(finding['term'])])
+        self.fields['reading'].set(rule['reading'] if rule else '')
+        self.scope.set(self.here_label if positioned or not rule or rule.get('occurrence') else '所有书籍' if not rule['book'] else self.book_label)
+        self.enabled.set(rule['enabled'] if rule else True)
+        if hasattr(self, 'version'):
+            state = location_states([finding], self.rules, self.directory, self.confirmed)[finding['review_id']]
+            self.version.set('corrected' if state == '已设纠音' else 'original')
+        return rule
+
+    def use_selected_phrase(self):
+        try:
+            selection = self.sample_text.get('sel.first', 'sel.last')
+            phrase = selection.strip()
+            selection_start = len(self.sample_text.get('1.0', 'sel.first')) + len(selection)-len(selection.lstrip())
+        except tk.TclError:
+            self.status.set('先在原句中选中要纠正的字或词组。')
+            return
+        if not phrase or len(phrase) > 80 or '\n' in phrase:
+            self.status.set('请选择 1～80 字、同一行内的字或词组。')
+            return
+        if self.busy:
+            self.stop_preview()
+        if not self.current_items:
+            self.status.set('请从本书检查或词库打开正文位置，再选择要纠正的文字。')
+            return
+        item = self.current_items[self.occurrence_position]
+        try:
+            selection_start = source_span(item['context'], self.fields['sample'].get(), selection_start, len(phrase),
+                item['context_offset'], len(item['term']))
+        except ValueError as error:
+            self.status.set(str(error))
+            return
+        offset = item['offset'] - item['context_offset'] + selection_start
+        if self.fields['replacement'].get().strip() and self.dirty() and not self.discard_or_save():
+            return
+        try:
+            position = make_occurrence(self.directory, item['source'], offset, phrase)
+        except (OSError, UnicodeError, ValueError) as error:
+            self.status.set(str(error))
+            return
+        applicable = resolve_rules(self.rules, '', self.directory)
+        key = rule_key(dict(term=phrase, book=book_key(self.directory), occurrence=position))
+        existing = next((rule for rule in applicable if rule_key(rule) == key), None)
+        existing = existing or next((rule for rule in applicable if rule['term'] == phrase and not rule.get('occurrence')), None)
+        self._loading = True
+        positioned = bool(getattr(self, '_source_panel', None))
+        self.current_items[self.occurrence_position] = dict(item, term=phrase, offset=offset, context_offset=selection_start)
+        if not positioned:
+            self.current_group = None
+            self.clear_check_selection()
+        self.current_id = existing['id'] if existing else None
+        if positioned and existing and not existing.get('occurrence'):
+            self.current_id = None
+        self._library_rule_id = existing['id'] if existing and not positioned else None
+        self._location_revision += 1
+        self._selected_target = dict(source=item['source'], offset=offset, term=phrase)
+        self.fields['term'].set(phrase)
+        self.fields['replacement'].set(existing.get('alternative', '') if existing and existing.get('use_original') else existing['replacement'] if existing else '')
+        self.fields['reading'].set(existing['reading'] if existing else '')
+        self.scope.set(self.here_label if positioned or not existing or existing.get('occurrence') or is_single_hanzi(phrase) else self.book_label if existing['book'] else '所有书籍')
+        self.enabled.set(existing['enabled'] if existing else True)
+        if hasattr(self, 'version'):
+            self.version.set('corrected')
+        self._loading = False
+        if existing:
+            old_scope = self.here_label if existing.get('occurrence') else self.book_label if existing['book'] else '所有书籍'
+            self._baseline = self.form_state() if positioned else self.form_state()[:3] + (old_scope, self.enabled.get()) + ((self.version.get(),) if hasattr(self, 'version') else ())
+        else:
+            self._baseline = ()
+        self.update_occurrence_controls()
+        self.update_state()
+        self.schedule_sentence_preview()
+        if positioned:
+            self._source_panel.reflect(item)
+        self.status.set(f'已选中“{phrase}”')
+        self.window.after_idle(self.reveal_replacement)
+
+    def render_occurrence(self):
+        self._selected_target = None
+        if self.current_items:
+            item = self.current_items[self.occurrence_position]
+            self.fields['sample'].set(item['context'])
+            self.source_text.set(f"{item['source']} · 第 {item['line']} 行")
+        self.update_occurrence_controls()
+        self.check_panel.show_current()
+        if getattr(self, '_source_panel', None):
+            self._source_panel.reflect(self.current_items[self.occurrence_position])
+        self.schedule_sentence_preview()
+
+    def update_occurrence_controls(self):
+        total = len(self.current_items)
+        self.sample_text.configure(state='normal')
+        self.sample_label.set('正文原句（选中文字纠音）' if total else '试听例句（可编辑，最多 500 字）')
+        samples = getattr(getattr(self, '_source_panel', None), 'sample_mode', False)
+        counter = (f'抽查第 {self.occurrence_position + 1} 句，共 {total} 句' if samples else
+                   f'第 {self.occurrence_position + 1} 处，共 {total} 处') if total else ''
+        self.occurrence_counter.set(counter)
+        self.previous_btn.configure(text='上一句' if samples else '上一处', state='normal' if total and self.occurrence_position > 0 else 'disabled')
+        self.next_btn.configure(text='下一句' if samples else '下一处', state='normal' if total and self.occurrence_position < total - 1 else 'disabled')
+        self.next_word_btn.pack_forget()
+
+    def move_occurrence(self, direction):
+        target = self.occurrence_position + direction
+        if 0 <= target < len(self.current_items):
+            if self.busy:
+                self.stop_preview()
+            clean = not self.dirty()
+            if not clean and (getattr(self, '_source_panel', None) or self.scope.get() == self.here_label):
+                items, group = self.current_items, self.current_group
+                if not self.discard_or_save():
+                    return
+                # 仅此处的草稿不能跟随“下一处”改绑；先处理旧位置，再加载新位置自己的规则。
+                self._library_rule_id = None
+                self._location_revision += 1
+                self.clear_library_selection()
+                self.current_items, self.current_group = items, group
+                clean = True
+            self.occurrence_position = target
+            if getattr(self, '_source_panel', None) is self.check_panel:
+                self.current_group = self.current_items[target]['term']
+            if clean and not self._library_rule_id:
+                self._loading = True
+                self.set_finding_rule(self.current_items[target])
+            self.render_occurrence()
+            if clean:
+                self._loading = False
+                self._baseline = self.form_state()
+                self.update_state()
+            self.status.set('已切换原句，带入对应已保存规则。' if clean else '当前原句已切换，保留纠音草稿；保存只替换填写的完整词组。')
+
+    def import_finding(self, item):
+        return self.load_findings([item])

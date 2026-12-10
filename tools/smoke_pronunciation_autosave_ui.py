@@ -1,0 +1,352 @@
+"""原生界面回归：临时书籍和词库，模拟 TTS，不触碰用户音频。"""
+import json
+import shutil
+import sys
+import tempfile
+import tkinter as tk
+import time
+import traceback
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from main import AudiobookGenerator
+from audio_processor import prepare_reading_text
+from pronunciation_store import resolve_rules
+from chapter_rebuild import RebuildChaptersDialog, build_rebuild_plan
+from correction_updates import CorrectionUpdateStore
+from models import TTSResult, VOICE_MAPPING
+from pydub.generators import Sine
+from smoke_pronunciation_ui import wait, visible
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix='autosave-ui-') as folder:
+        base = Path(folder); book = base/'demo_txt'; book.mkdir()
+        texts = {'001 第一章.txt': '很久以前，他重重地摔倒了。\n她重重地推开门。\n后来他重重地摔倒。\n孩子重重地摔倒。',
+                 '002 第二章.txt': '她屏住呼吸。他屏住呼吸。', '003 第三章.txt': '天气晴朗。'}
+        for name, text in texts.items(): (book/name).write_text(text)
+        config=base/'config.json'; config.write_text(json.dumps(dict(last_txt_dir=str(book), merge_audio=False)))
+        fixture = base/'generated.mp3'
+        Sine(500).to_audio_segment(duration=300).export(fixture, format='mp3', bitrate='32k')
+        errors, spoken = [], []
+        root = tk.Tk()
+        root.report_callback_exception = lambda kind, value, trace: errors.append(''.join(traceback.format_exception(kind, value, trace)))
+        def tts(text, voice, speed, pitch, volume, output_file, **kwargs):
+            spoken.append((text, (voice,speed,pitch,volume)))
+            shutil.copyfile(fixture, output_file)
+        edge=SimpleNamespace(voices=['云健(男)'], text_to_speech=tts)
+        with patch.object(AudiobookGenerator, '_get_config_path', return_value=str(config)), \
+             patch.object(AudiobookGenerator, '_create_root_window', return_value=(root, False)), \
+             patch('main.EdgeTTSWrapper', return_value=edge), \
+             patch('generation_manager.messagebox.showinfo'), \
+             patch('generation_manager.messagebox.showerror'), \
+             patch('pronunciation_dialog.ask_unsaved_changes', side_effect=AssertionError('有效修改不该询问保存')):
+            app = AudiobookGenerator(); app.pronunciation_store.save([])
+            wait(root, lambda: not app.pronunciation_preflight.running and not app._audio_check_running, '预检未完成')
+            assert app.files_tree.set('001 第一章.txt', 'status') == '未生成'
+            app.open_pronunciation_manager(); ed=app.pronunciation_dialog
+            root.update()
+            def search(term):
+                ed.notebook.select(ed.manual_tab); root.update()
+                ed.manual_panel.chapter.set('全部章节')
+                ed.manual_panel.query.set(term); ed.manual_panel.search()
+                wait(root, lambda: ed.manual_panel.job is None and bool(ed.current_items)
+                     and ed.fields['term'].get()==term, '查找未完成 '+term)
+                root.update()
+            def saved():
+                wait(root, lambda: not ed.dirty() and ed._autosave_job is None, '自动保存失败：'+ed.status.get())
+                assert not errors, errors
+
+            def click_version_tab(index):
+                root.update_idletasks()
+                tabs = ed.version_tabs
+                for y in range(4, tabs.winfo_height(), 5):
+                    for x in range(6, tabs.winfo_width(), 10):
+                        try:
+                            hit = tabs.index(f'@{x},{y}')
+                        except tk.TclError:
+                            continue
+                        if hit == index:
+                            tabs.event_generate('<Button-1>', x=x, y=y)
+                            root.update()
+                            return
+                raise AssertionError(f'找不到读法标签 {index}')
+
+            search('重重')
+            assert len(ed.manual_panel.results)==4
+            assert ed.version.get()=='original' and not ed.store.load()
+            assert ed.version_tabs.index('current') == 0
+            assert str(ed.audio_update_btn.cget('default'))=='normal'
+            # Nonblue generation is still enabled, no implicit network/audio work.
+            plans=[]
+            with patch('chapter_rebuild.RebuildChaptersDialog', side_effect=lambda parent,plan,app: (plans.append(plan) or SimpleNamespace(result=None))):
+                ed.audio_update_btn.invoke()
+            assert [entry.filename for entry in plans[0].entries]==['001 第一章.txt']
+            assert plans[0].entries[0].old_fingerprint is None
+            click_version_tab(0); saved()
+            assert len(ed.store.load())==1
+            assert ed.tree.item(ed.current_id, 'values')[1].startswith('原音 · ')
+            assert ed.manual_panel.listing.set('0','status')=='已核准'
+            ed.notebook.select(ed.check_tab); root.update()
+            ed.check_panel.view.set('未审核'); root.update()
+            rows = ed.check_panel.listing.get_children()
+            assert rows and all(ed.check_panel.listing.set(row, 'status') == '未审核' for row in rows)
+            ed.check_panel.view.set('已处理'); root.update()
+            assert any(ed.check_panel.listing.set(row, 'status') == '已核准' for row in ed.check_panel.listing.get_children())
+            ed.notebook.select(ed.manual_tab); root.update()
+            ed.move_occurrence(1); click_version_tab(1)
+            assert ed.version_tabs.index('current') == 1 and ed.version.get() == 'corrected'
+            assert ed.editor_panel.grid_info()['in'] == ed.version_pages[1]
+            assert not ed.reading_picker.winfo_ismapped() and len(ed.store.load()) == 1
+            ed.fields['replacement'].set('众众'); saved()
+            assert len(ed.store.load())==2
+            ed.move_occurrence(1); ed.activate_version_tab(0); saved()
+            assert str(ed.audio_update_btn.cget('default'))=='normal', '三处完成不能算整章完成'
+            ed.move_occurrence(1); click_version_tab(1)
+            assert ed.reading_picker.winfo_ismapped() and ed.reading_menu.index('end') == 0
+            visible(ed, ed.version_tabs)
+            visible(ed, ed.reading_picker)
+            # 默认和最小窗口都应完整显示常用纠音控件。
+            for size in ('1020x650', '980x620'):
+                ed.window.geometry(size)
+                root.update()
+                assert ed.editor_canvas.yview() == (0.0, 1.0), size
+                assert not ed.editor_scrollbar.winfo_ismapped(), size
+                for widget in (*ed.scope_radios, ed.original_btn, ed.candidate_btn, ed.previous_btn, ed.next_btn):
+                    visible(ed, widget)
+            ed.window.geometry('1020x650'); root.update()
+            assert ed.reading_menu.entrycget(0, 'label') == 'zhòng zhòng · 众众'
+            assert ed.fields['replacement'].get() == '' and ed.scope.get() == ed.here_label
+            ed.reading_menu.invoke(0); saved()
+            assert ed.fields['replacement'].get() == '众众' and ed.scope.get() == ed.here_label
+            assert str(ed.audio_update_btn.cget('default'))=='active', ed.chapter_review_text.get()
+            assert len(ed.store.load())==4
+            assert not ed.save_btn.winfo_ismapped() and not ed.select_phrase_btn.winfo_ismapped()
+            # Same preview excerpt/settings for original and correction; no actual cloud/playback.
+            sample=ed.fields['sample'].get(); ed.fields['sample'].set(sample[sample.index('重重'):])
+            assert not hasattr(ed, 'preview_voice') and not hasattr(app, 'extraction_summary_bar')
+            controls = (app.voice_var, app.speed_var, app.pitch_var, app.volume_var)
+            previous_settings = tuple(control.get() for control in controls)
+            for control, value in zip(controls, ('晓晓(女)', .9, 6, 70)):
+                control.set(value)
+            with patch('pronunciation_dialog.subprocess.Popen', return_value=SimpleNamespace(poll=lambda:0, returncode=0)):
+                ed.original_btn.invoke(); wait(root,lambda:not ed.busy,'原音试听未完成')
+                ed.candidate_btn.invoke(); wait(root,lambda:not ed.busy,'纠音试听未完成')
+            assert spoken[-2][0].startswith('重重') and spoken[-1][0].startswith('众众'), spoken
+            assert spoken[-2][1] == spoken[-1][1] == (VOICE_MAPPING['晓晓(女)'], .9, 6, 70)
+            for control, value in zip(controls, previous_settings):
+                control.set(value)
+            assert len(ed.store.load())==4
+            # Shared original choice, provenance, and inherited locations.
+            search('屏住'); ed.activate_version_tab(0); saved()
+            ed.scope.set('所有书籍'); ed.scope_selected(); saved()
+            assert ed.manual_panel.listing.set('0','status')=='已核准'
+            assert ed.manual_panel.listing.set('1','status')=='遵循记录'
+            assert ed.applied_scope_label.cget('text') == '当前沿用：所有书籍'
+            assert '原音' in ed.tree.item(ed.current_id,'values')[1]
+            assert '第二章' in ed.tree.item(ed.current_id,'values')[3]
+            # Inherited choice changes locally by default; accumulates without touching global.
+            ed.move_occurrence(1); root.update()
+            visible(ed, ed.applied_scope_label)
+            assert ed.applied_scope_label.cget('text') == '当前沿用：所有书籍'
+            assert ed.scope.get() == ed.here_label and ed.scope_title.cget('text') == '修改范围'
+            ed.activate_version_tab(1); ed.fields['replacement'].set('丙住'); saved()
+            assert not ed.applied_scope_label.winfo_ismapped()
+            assert len(ed.store.load())==6
+            # Record editing has the same matching sentence on both sides; disabling persists.
+            local_rule = next(rule for rule in ed.store.load() if rule['term']=='屏住' and rule.get('occurrence'))
+            ed.load_rule(local_rule)
+            wait(root, lambda: bool(ed.current_items) and bool(ed.manual_panel.results), '记录定位未完成')
+            assert ed.notebook.select()==str(ed.manual_tab)
+            assert ed.manual_panel.has_location(ed.current_items[ed.occurrence_position])
+            ed.toggle_rule(local_rule['id'])
+            ed.fields['replacement'].set('秉住'); saved()
+            stored = next(rule for rule in ed.store.load() if rule['id']==local_rule['id'])
+            assert stored['replacement']=='秉住' and not stored['enabled']
+            ed.fields['replacement'].set('丙住'); saved(); ed.toggle_rule(local_rule['id'])
+            # Empty left pane must not leave stale editable sentence at right.
+            ed.manual_panel.query.set('不存在的短语'); ed.manual_panel.search()
+            wait(root,lambda:ed.manual_panel.job is None,'空查找未结束')
+            root.update(); assert not ed.current_items and not ed.listen_frame.winfo_ismapped()
+            # Selecting suggestions must only display a row from that list.
+            ed.notebook.select(ed.check_tab); root.update()
+            if ed.current_items:
+                assert ed.check_panel.has_location(ed.current_items[ed.occurrence_position])
+            assert ed.close()
+            app.open_pronunciation_manager(); ed=app.pronunciation_dialog; root.update()
+            search('重重'); ed.move_occurrence(0)
+            assert ed.version.get()=='original'
+            ed.move_occurrence(1); assert ed.version.get()=='corrected' and ed.fields['replacement'].get()=='众众'
+            raw=texts['001 第一章.txt']; read=prepare_reading_text(raw,'',True,resolve_rules(ed.store.load(),'',book),source='001 第一章.txt')
+            assert read.count('众众')==2 and read.count('重重')==2
+            # Seventh edit after restart must preserve edits 1–6.
+            ed.move_occurrence(1); ed.activate_version_tab(1); ed.fields['replacement'].set('众众'); saved()
+            read=prepare_reading_text(raw,'',True,resolve_rules(ed.store.load(),'',book),source='001 第一章.txt')
+            assert read.count('众众')==3 and read.count('重重')==1
+            # No hidden confirmation or fixed MP3 text in main audio action.
+            assert 'MP3' not in ed.audio_update_btn.cget('text')
+            ed.window.geometry('1020x650'); root.update()
+            visible(ed, ed.audio_update_btn)
+            for name,text in texts.items(): assert (book/name).read_text()==text
+            assert not errors, errors
+            # First generation offers all saved missing chapters together, excluding untouched ones.
+            plans=[]
+            with patch('chapter_rebuild.RebuildChaptersDialog', side_effect=lambda parent,plan,app: (plans.append(plan) or SimpleNamespace(result=None))):
+                ed.finish_audio()
+            assert {entry.filename for entry in plans[0].entries}=={'001 第一章.txt','002 第二章.txt'}
+            ed.notebook.select(ed.check_tab); root.update()
+
+            class InspectAndLocate(RebuildChaptersDialog):
+                def body(self, master):
+                    table = super().body(master)
+                    self.after(80, self.inspect)
+                    return table
+
+                def inspect(self):
+                    try:
+                        assert self.selected == {'001 第一章.txt', '002 第二章.txt'}
+                        assert self.table.set('002 第二章.txt', 'action') == '首次生成'
+                        self.clear_selection_btn.invoke()
+                        assert not self.selected and str(self.generate_btn.cget('state')) == 'disabled'
+                        self.select_all_btn.invoke()
+                        assert self.selected == {'001 第一章.txt', '002 第二章.txt'}
+                        self.table.selection_set('002 第二章.txt')
+                        self.show_details()
+                        assert self.details_table.heading('change', 'text') == '当前生效的纠音'
+                        assert self.details_table.get_children()
+                        assert str(self.locate_btn.cget('state')) == 'normal'
+                        self.locate_btn.invoke()
+                    finally:
+                        if self.winfo_exists():
+                            self.cancel()
+
+            with patch('chapter_rebuild.RebuildChaptersDialog', InspectAndLocate):
+                ed.finish_audio()
+            root.update()
+            assert not errors, errors
+            assert ed.notebook.select() == str(ed.manual_tab)
+            assert ed.manual_panel.chapter.get() == '002 第二章.txt'
+            assert ed.current_items[ed.occurrence_position]['source'] == '002 第二章.txt'
+            assert ed.fields['replacement'].get() == '丙住'
+            # Real chapter generation/publishing pipeline, local tone fixture instead of cloud TTS.
+            audio=Path(app.get_audio_output_dir()); audio.mkdir(parents=True,exist_ok=True)
+            for name in texts:
+                Sine(200).to_audio_segment(duration=200).export(audio/Path(name).with_suffix('.mp3'),format='mp3',bitrate='32k')
+            old={path.name:path.read_bytes() for path in audio.glob('*.mp3')}
+            assert ed.close(); app.open_pronunciation_manager(); ed=app.pronunciation_dialog; root.update()
+            search('重重')
+            # A mixed update dialog defaults to changed audio only, and keeps blocked rows visible.
+            new_chapter = book/'004 首次生成.txt'
+            new_chapter.write_text('天气晴朗。', encoding='utf-8')
+            try:
+                plan = build_rebuild_plan(book, audio, [
+                    dict(source='001 第一章.txt', pending_update=True), dict(source='002 第二章.txt'),
+                    dict(source=new_chapter.name), dict(source='005 缺失.txt', pending_update=True),
+                ], [], ('云健(男)', .8, 0, 100), from_changes=True)
+
+                class InspectMixed(RebuildChaptersDialog):
+                    def buttonbox(self):
+                        super().buttonbox()
+                        self.after(80, self.inspect)
+
+                    def inspect(self):
+                        try:
+                            assert self.selected == {'001 第一章.txt'}
+                            assert self.table.set('001 第一章.txt', 'action') == '待更新'
+                            assert self.table.set('002 第二章.txt', 'action') == '手动重录'
+                            assert self.table.set(new_chapter.name, 'action') == '首次生成'
+                            assert self.table.set('005 缺失.txt', 'action') == '原文 TXT 缺失'
+                            self.select_all_btn.invoke()
+                            assert self.selected == {'001 第一章.txt', '002 第二章.txt', new_chapter.name}
+                        finally:
+                            self.cancel()
+
+                InspectMixed(ed.window, plan, app)
+            finally:
+                new_chapter.unlink()
+
+            class ApproveAll(RebuildChaptersDialog):
+                def body(self, master):
+                    value=super().body(master); self.after(80,self.ok); return value
+
+            class ApproveManual(RebuildChaptersDialog):
+                def buttonbox(self):
+                    super().buttonbox()
+                    assert not self.selected and str(self.generate_btn.cget('state')) == 'disabled'
+                    assert self.table.set('001 第一章.txt', 'action') == '手动重录'
+                    self.flip('001 第一章.txt')
+                    self.after(80, self.ok)
+
+            before=len(spoken)
+            with patch('chapter_rebuild.RebuildChaptersDialog',ApproveManual): ed.finish_audio()
+            wait(root,lambda:not app.is_generating,'整章生成未完成',seconds=25)
+            assert app.task_rebuild_plan and len(app.task_rebuild_plan.entries)==1
+            generated=''.join(text for text,_ in spoken[before:])
+            assert generated.count('众众')==3 and generated.count('重重')==1, generated
+            assert (app.task_rebuild_plan.backup_dir/'001 第一章.mp3').read_bytes()==old['001 第一章.mp3']
+            assert (audio/'002 第二章.mp3').read_bytes()==old['002 第二章.mp3']
+            assert (audio/'003 第三章.mp3').read_bytes()==old['003 第三章.mp3']
+            # Failed replacement retains previous audio and its pending update.
+            app.open_pronunciation_manager(); ed=app.pronunciation_dialog; root.update(); search('重重')
+            ed.activate_version_tab(1); ed.fields['replacement'].set('众众'); saved()
+            wait(root,lambda:not ed._update_jobs,'更新清单未完成')
+            previous=(audio/'001 第一章.mp3').read_bytes()
+            with patch('chapter_rebuild.RebuildChaptersDialog',ApproveAll), patch('generation_manager._process_audio_chunk',return_value=TTSResult.FAILED):
+                ed.finish_audio(); wait(root,lambda:not app.is_generating,'失败任务未结束',seconds=25)
+            assert (audio/'001 第一章.mp3').read_bytes()==previous
+            updates=CorrectionUpdateStore(base/'pronunciation_audio_updates.json')
+            chapter = '001 第一章.txt'
+            assert chapter in updates.pending(book,audio)
+            assert app.files_tree.set(chapter, 'status') == '更新失败 · 待更新'
+            selection = dict(app.selection_states)
+            class ApproveFromHome(RebuildChaptersDialog):
+                def body(self, master):
+                    value = super().body(master)
+                    assert self.parent is root
+                    assert self.table.selection() == (chapter,)
+                    assert self.selected == {chapter}
+                    self.after(80, self.ok)
+                    return value
+            app.files_tree.see(chapter)
+            root.update()
+            x, y, width, height = app.files_tree.bbox(chapter, 'status')
+            with patch('chapter_rebuild.RebuildChaptersDialog', ApproveFromHome):
+                app.files_tree.event_generate('<Button-1>', x=x+width//2, y=y+height//2)
+                assert app.is_generating, errors
+                wait(root, lambda: not app.is_generating, '从首页重试更新未完成', seconds=25)
+            assert chapter not in updates.pending(book, audio)
+            assert app.files_tree.set(chapter, 'status') == '已生成'
+            assert app.selection_states == selection
+            app.open_pronunciation_manager(); ed=app.pronunciation_dialog; root.update(); search('重重')
+            # A shorter existing original record must not shrink a longer search target.
+            ed.activate_version_tab(0); saved()
+            search('重重地摔倒')
+            assert ed.fields['term'].get()=='重重地摔倒'
+            assert ed.sample_text.get(*ed.sample_text.tag_ranges('term')[:2])=='重重地摔倒'
+            ed.scope.set(ed.book_label); ed.scope_selected(); saved()
+            assert any(rule['term']=='重重地摔倒' and rule.get('use_original') and not rule.get('occurrence') for rule in ed.store.load())
+            search('重重')
+            # A longer effective record appears as the row label, matching the editor.
+            assert ed.manual_panel.listing.set('0','term')==ed.fields['term'].get()
+            ed.manual_panel.approval.set('遵循记录'); ed.manual_panel.filter_results(); root.update()
+            assert all(ed.manual_panel.listing.set(row,'status')=='遵循记录' for row in ed.manual_panel.listing.get_children())
+            ed.manual_panel.approval.set('未审核'); ed.manual_panel.filter_results(); root.update()
+            assert not ed.current_items and not ed.listen_frame.winfo_ismapped()
+            ed.manual_panel.approval.set('核准：全部'); ed.manual_panel.filter_results(); root.update()
+            assert ed.current_items and ed.manual_panel.has_location(ed.current_items[ed.occurrence_position])
+            assert not errors, errors
+            if '--show' in sys.argv:
+                print('READY: isolated demo window; close to finish', flush=True)
+                until=time.monotonic()+55
+                while ed.window.winfo_exists() and time.monotonic()<until: root.update(); time.sleep(.05)
+                if ed.window.winfo_exists(): ed.close()
+            else: assert ed.close()
+            app.pronunciation_preflight.clear()
+            if hasattr(app,'correction_update_executor'):app.correction_update_executor.shutdown(wait=True)
+            root.destroy()
+            print('PASS: 自动保存、整章更新与备份、首页待更新入口及失败重试。')
+
+
+if __name__=='__main__': main()

@@ -181,6 +181,34 @@ class EpubProcessorTests(unittest.TestCase):
         self.assertIn("公众对工业革命的两大误读", text)
         self.assertNotIn("考察低空飞行器", text)
 
+    def test_numbered_caption_and_simple_references_are_removed(self):
+        html = """<html><body><h1>解释</h1>
+        <p>这称为经验主义，见图1-1。</p>
+        <div><img src="a.jpg"/><p class="picture-txt">图1-1　经验主义</p></div>
+        <p>地轴是倾斜的，如图1-2所示。每年都有季节变化。</p>
+        <div><img src="b.jpg"/><p>图1-2　对季节的解释</p></div>
+        <p>图1-1中的曲线值得研究。见图1-10。未知指引见图9-1。</p>
+        </body></html>"""
+        _, text = clean_text_from_html_bytes(html.encode())
+        self.assertIn('这称为经验主义。', text)
+        self.assertIn('地轴是倾斜的。每年都有季节变化。', text)
+        self.assertNotIn('图1-1　经验主义', text)
+        self.assertIn('图1-1中的曲线值得研究', text)
+        self.assertIn('见图1-10', text)
+        self.assertIn('见图9-1', text)
+
+    def test_body_and_substantive_caption_are_preserved(self):
+        html = """<body><p>见图2-1。</p><img src="a.jpg"/>
+        <p>图2-1说明了能量如何变化，这个解释属于正文。</p>
+        <p>图书市场发生了变化。</p>
+        <div><img src="b.jpg"/><p>图2-2　曲线解释。它包含必要的独立论证。</p></div>
+        </body>"""
+        _, text = clean_text_from_html_bytes(html.encode())
+        self.assertIn('图2-1说明了能量如何变化', text)
+        self.assertIn('它包含必要的独立论证', text)
+        self.assertIn('图书市场发生了变化', text)
+        self.assertIn('见图2-1', text)
+
     @staticmethod
     def _build_sample_epub(target: Path):
         book = epub.EpubBook()

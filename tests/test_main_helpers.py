@@ -7,6 +7,42 @@ from main import AudiobookGenerator
 
 
 class MainHelperTests(unittest.TestCase):
+    def pronunciation_app(self, old_book, current_book, existence):
+        app = AudiobookGenerator.__new__(AudiobookGenerator)
+        app.is_generating = False
+        app.txt_dir = Mock()
+        app.txt_dir.get.return_value = current_book
+        app.pronunciation_store = object()
+        app.pronunciation_dialog = Mock()
+        app.pronunciation_dialog.directory = old_book
+        app.pronunciation_dialog.window.winfo_exists.side_effect = existence
+        return app
+
+    def test_reopening_same_book_reuses_its_editor(self):
+        app = self.pronunciation_app('/tmp/book-a', '/tmp/book-a', [True])
+        with patch('pronunciation_dialog.PronunciationDialog') as create:
+            app.open_pronunciation_manager()
+        app.pronunciation_dialog.window.lift.assert_called_once()
+        app.pronunciation_dialog.close.assert_not_called()
+        create.assert_not_called()
+
+    def test_switching_books_honors_cancelled_unsaved_changes(self):
+        app = self.pronunciation_app('/tmp/book-a', '/tmp/book-b', [True, True])
+        old = app.pronunciation_dialog
+        with patch('pronunciation_dialog.PronunciationDialog') as create:
+            app.open_pronunciation_manager()
+        old.close.assert_called_once()
+        create.assert_not_called()
+        self.assertIs(app.pronunciation_dialog, old)
+
+    def test_switching_books_opens_the_new_book_after_old_editor_closes(self):
+        app = self.pronunciation_app('/tmp/book-a', '/tmp/book-b', [True, False])
+        old = app.pronunciation_dialog
+        with patch('pronunciation_dialog.PronunciationDialog') as create:
+            app.open_pronunciation_manager()
+            create.assert_called_once_with(app, app.pronunciation_store)
+        old.close.assert_called_once()
+
     @patch("main.tk.Tk")
     @patch("main.TkinterDnD")
     def test_drag_extension_failure_falls_back_to_normal_window(self, dnd_mock, tk_mock):

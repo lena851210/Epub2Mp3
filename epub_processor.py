@@ -6,6 +6,7 @@
 import os
 import re
 import json
+from difflib import SequenceMatcher
 from typing import Dict, Any, List, Tuple, Optional, Callable
 from urllib.parse import unquote
 
@@ -22,6 +23,7 @@ from models import (
     clean_text_from_html_bytes,
     sanitize_filename
 )
+from text_cleanup import is_production_metadata_page
 
 # 全局变量：最后输出目录
 last_output_dir = None
@@ -36,20 +38,18 @@ SAVED_METADATA_FILENAME = ".epub-to-mp3-metadata.json"
 CHAPTER_HEADING_RE = re.compile(
     r"^\s*(第[0-9一二三四五六七八九十百千万零〇两]+[章节回卷篇部].{0,30}|Chapter\s+\d+.*|CHAPTER\s+\d+.*)\s*$"
 )
+_NUMBERED_PREFIX_RE = re.compile(r'^\s*(\d{1,4})[.．、]\s*(\S.*)$')
+_NUMBERED_SECTION_RE = re.compile(r'^[（(][0-9一二三四五六七八九十百零〇两]+[）)]\s*[^。！？!?]{1,30}$')
+_PREVIEW_LABEL_RE = re.compile(r'^(?:内容简介|內容簡介|内容介绍|內容介紹|内容预览|內容預覽|试读|試讀)$')
 
 # 很短的章节，低于这个字数就认为"可能是目录/扉页/空页/碎片"，会尝试合并到下一章
 MIN_CHAPTER_CHARS = 350
 
-# 很短且疑似"噪音页"的标题关键字（只有很短时才丢弃）
-NOISE_TITLE_RE = re.compile(
-    r"(目录|封面|版权|扉页|出版|前言|序|推荐|致谢|引言|插图|图表|索引)",
-    re.IGNORECASE
-)
-
 # 明确不适合作为音频章节的 EPUB 目录项。
 # 前言、序言、致谢等仍可能有收听价值，不在这里一刀切删除。
 NON_AUDIO_TOC_TITLE_RE = re.compile(
-    r"^\s*(封面|封底|扉页|书名页|版权(?:信息)?|目录)\s*$",
+    r"^\s*(封面|封底|扉页|扉頁|书名页|書名頁|版权(?:信息|声明|页)?|版權(?:資訊|信息|聲明|宣告|頁)?"
+    r"|目录|目錄|出版信息|出版資訊|插图目录|插圖目錄|图表目录|圖表目錄|索引)\s*$",
     re.IGNORECASE,
 )
 
@@ -142,6 +142,44 @@ def structural_headings_from_page(title: str, content: str) -> List[str]:
     return headings
 
 
+def internal_heading(text: str):
+    """只识别独立短标题；网页序号不作为实际章节标题的一部分。"""
+    value = normalize_whitespace(text or '').strip()
+    prefix = _NUMBERED_PREFIX_RE.fullmatch(value)
+    title = prefix.group(2).strip() if prefix else value
+    if len(title) > 60 or re.search(r'[。！？!?“”「」]', title):
+        return None
+    if CHAPTER_HEADING_RE.fullmatch(title) and not is_caption_like_text(title):
+        return title, 'numbered_chapter' if prefix else 'chapter', int(prefix.group(1)) if prefix else None
+    if prefix and _NUMBERED_SECTION_RE.fullmatch(title):
+        return title, 'numbered_section', int(prefix.group(1))
+    return None
+
+
+def remove_duplicate_opening_previews(chapters: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """仅跳过明确标为简介／试读、且与紧接正文开头近乎相同的长预览。"""
+    result = []
+    for index, chapter in enumerate(chapters):
+        paragraphs = [p.strip() for p in chapter.get('content', '').split('\n\n') if p.strip()]
+        title = _NUMBERED_PREFIX_RE.sub(r'\2', chapter.get('title', '')).strip()
+        first = _NUMBERED_PREFIX_RE.sub(r'\2', paragraphs[0]).strip() if paragraphs else ''
+        if _PREVIEW_LABEL_RE.fullmatch(first):
+            paragraphs = paragraphs[1:]
+        elif not _PREVIEW_LABEL_RE.fullmatch(title):
+            result.append(chapter)
+            continue
+        if paragraphs and internal_heading(paragraphs[-1]):
+            paragraphs = paragraphs[:-1]  # 预览末尾有时还带有下一个正文标题。
+        preview = re.sub(r'\s+', '', ''.join(paragraphs))
+        if index + 1 < len(chapters) and len(paragraphs) >= 5 and 500 <= len(preview) <= 12000:
+            following = [p.strip() for p in chapters[index + 1].get('content', '').split('\n\n') if p.strip()]
+            opening = re.sub(r'\s+', '', ''.join(following[:len(paragraphs)]))
+            if abs(len(opening) - len(preview)) <= len(preview) * .03 and SequenceMatcher(None, preview, opening, autojunk=False).ratio() >= .985:
+                continue
+        result.append(chapter)
+    return result
+
+
 def split_chapter_by_internal_headings(ch: Dict[str, Any]) -> List[Dict[str, Any]]:
     """
     如果一个章节正文中出现多个"第X章/第X节"之类标题段落，则按标题切成多个子章节。
@@ -159,10 +197,12 @@ def split_chapter_by_internal_headings(ch: Dict[str, Any]) -> List[Dict[str, Any
 
     parts: List[Dict[str, Any]] = []
     cur_title = title
+    cur_confirmed = bool(ch.get('toc_confirmed'))
     buf: List[str] = []
-
-    # 防止误切：每一段至少要积累一定正文后，遇到新标题才真正切开
-    MIN_BODY_BEFORE_SPLIT = 800
+    details = [internal_heading(p) for p in paras]
+    section_numbers = {value[2] for value in details if value and value[1] == 'numbered_section'}
+    # “42.（一）主题”只有连续出现至少两项才作为独立篇目，避免拆开普通编号清单。
+    accepted_sections = {number for number in section_numbers if number - 1 in section_numbers or number + 1 in section_numbers}
 
     def flush():
         nonlocal buf, cur_title
@@ -172,7 +212,7 @@ def split_chapter_by_internal_headings(ch: Dict[str, Any]) -> List[Dict[str, Any
                 "title": cur_title or title,
                 "content": txt,
                 "hrefs": hrefs[:],
-                "toc_confirmed": bool(ch.get("toc_confirmed")),
+                "toc_confirmed": cur_confirmed,
                 # 父级结构标题只在拆分后的第一段开头朗读一次。
                 "structural_headings": (
                     list(ch.get("structural_headings", []) or []) if not parts else []
@@ -180,22 +220,17 @@ def split_chapter_by_internal_headings(ch: Dict[str, Any]) -> List[Dict[str, Any
             })
         buf = []
 
-    for p in paras:
-        # p 很像一个"章节标题"
-        if CHAPTER_HEADING_RE.match(p) and _count_chars(p) <= 60:
-            # 图题/表题不应作为分章点
-            if is_caption_like_text(p):
-                buf.append(p)
+    for p, heading in zip(paras, details):
+        if heading and (heading[1] != 'numbered_section' or heading[2] in accepted_sections):
+            next_title, kind, _number = heading
+            if not buf:
+                cur_title, cur_confirmed = next_title, True
                 continue
-
-            # 如果前面积累的正文足够多，才切分
-            if _count_chars("\n\n".join(buf)) >= MIN_BODY_BEFORE_SPLIT:
+            # 无序号的宽松标题仍需足够正文；带网页序号的独立标题可保留较短章节。
+            minimum = 80 if kind.startswith('numbered_') else 800
+            if _count_chars("\n\n".join(buf)) >= minimum:
                 flush()
-                cur_title = p
-                continue
-            else:
-                # 正文还不够就别切，避免标题孤零零一行变成小文件
-                buf.append(p)
+                cur_title, cur_confirmed = next_title, True
                 continue
 
         buf.append(p)
@@ -216,6 +251,7 @@ def postprocess_chapters(chapters: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     expanded: List[Dict[str, Any]] = []
     for ch in chapters:
         expanded.extend(split_chapter_by_internal_headings(ch))
+    expanded = remove_duplicate_opening_previews(expanded)
 
     # 2) 合并/过滤短章节 + 卷标题处理
     result: List[Dict[str, Any]] = []
@@ -239,7 +275,7 @@ def postprocess_chapters(chapters: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                 continue
 
         # 丢弃：很短 + 标题疑似噪音页（目录/版权等）
-        if chars < 800 and title and NOISE_TITLE_RE.search(title):
+        if chars < 800 and title and NON_AUDIO_TOC_TITLE_RE.fullmatch(title):
             # 结构标题不应因紧跟一个被过滤页面而丢失。
             for heading in list(ch.get("structural_headings", []) or []):
                 if heading and heading not in pending_structural_headings:
@@ -783,7 +819,7 @@ def remove_leading_title_from_text(title: str, text: str) -> str:
     if separator and title_key and _heading_compare_key(first_paragraph) == title_key:
         return remaining_text.lstrip()
 
-    if norm_text.startswith(norm_title):
+    if norm_text.startswith(norm_title) and len(norm_text) > len(norm_title) and norm_text[len(norm_title)] in " \t\n:：.-_—·":
         title_end_pos = len(norm_title)
         while title_end_pos < len(norm_text) and norm_text[title_end_pos] in " :：.-_———·\n\r\t":
             title_end_pos += 1
@@ -819,7 +855,7 @@ def remove_leading_title_from_text(title: str, text: str) -> str:
 
 def dedupe_adjacent_paragraphs(text: str, title: str = "", scan_first_n: int = 12) -> str:
     """
-    清理紧挨着的重复段落/重复标题行。
+    仅清理正文开始前的重复标题；重复正文可能是有意安排，不能自动删除。
     """
     if not text:
         return text
@@ -832,19 +868,16 @@ def dedupe_adjacent_paragraphs(text: str, title: str = "", scan_first_n: int = 1
     simp_title = _heading_compare_key(norm_title) if norm_title else ""
 
     cleaned = []
-    prev_s = None
+    before_body = True
 
     for i, p in enumerate(paras):
         sp = _heading_compare_key(p)
 
-        if prev_s is not None and sp == prev_s:
-            continue
-
-        if simp_title and i < scan_first_n and sp == simp_title:
+        if before_body and simp_title and i < scan_first_n and sp == simp_title:
             continue
 
         cleaned.append(p)
-        prev_s = sp
+        before_body = False
 
     return "\n\n".join(cleaned)
 
@@ -883,11 +916,12 @@ def remove_redundant_heading_lines(text: str, title: str = "", scan_first_lines:
     ) if title_s else ""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     result = []
+    before_body = True
 
     for i, line in enumerate(lines):
         ln = line.strip()
 
-        if i < scan_first_lines and ln:
+        if before_body and i < scan_first_lines and ln:
             cur_s = simplify(ln)
 
             # EPUB 常把“第一章”和“中国为什么叫中国”分成两个 h1。
@@ -900,6 +934,7 @@ def remove_redundant_heading_lines(text: str, title: str = "", scan_first_lines:
 
             if not looks_like_heading(ln):
                 result.append(line)
+                before_body = False
                 continue
 
             # 当前行如果其实更像图题，不删
@@ -929,6 +964,8 @@ def remove_redundant_heading_lines(text: str, title: str = "", scan_first_lines:
                         continue
 
         result.append(line)
+        if ln:
+            before_body = False
 
     return normalize_whitespace("\n".join(result))
 
@@ -1084,12 +1121,11 @@ def build_chapters_from_book(book: epub.EpubBook) -> List[Dict[str, Any]]:
 
             toc_segments = extract_toc_anchor_segments(content_bytes, file_toc_entries)
             if toc_segments:
-                if current:
-                    finalize_current()
-
                 for segment in toc_segments:
+                    if current:
+                        finalize_current()
                     title = (segment.get("title") or "").strip()
-                    if _is_non_audio_toc_title(title):
+                    if _is_non_audio_toc_title(title) or is_production_metadata_page(title, segment.get('content', '')):
                         continue
 
                     current = {
@@ -1098,12 +1134,16 @@ def build_chapters_from_book(book: epub.EpubBook) -> List[Dict[str, Any]]:
                         "hrefs": [segment.get("href", href)],
                         "toc_confirmed": True,
                     }
-                    finalize_current()
+                # 目录标的是篇目起点；最后一篇可能还包含后续未单列的正文文件。
                 continue
 
         soup_title, text = clean_text_from_html_bytes(content_bytes)
         text = normalize_whitespace(text or "")
         text_len = len(text.strip())
+        if is_production_metadata_page(soup_title, text):
+            if current:
+                finalize_current()
+            continue
 
         toc_title = href_title_map.get(href, "").strip() if href else ""
         leaf_title = leaf_toc_map.get(href, "").strip() if href else ""
@@ -1132,6 +1172,10 @@ def build_chapters_from_book(book: epub.EpubBook) -> List[Dict[str, Any]]:
             }
             if text:
                 current["texts"].append(text)
+            continue
+
+        # 封面、纯图片或已清理的页面不应产生一个猜测标题。
+        if not text:
             continue
 
         # 3) 没有 TOC 时，短 soup_title 也可作为候选，但要排除图题/说明文字
