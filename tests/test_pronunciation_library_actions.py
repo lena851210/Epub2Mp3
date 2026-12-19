@@ -76,7 +76,7 @@ class LibraryActionTests(unittest.TestCase):
             store.save([local])
             removed = store.delete('one')
             store.restore(removed)
-            self.assertEqual(store.load(), [local])
+            self.assertEqual(store.load(), [dict(local, engine='Edge')])
 
     def test_restore_does_not_overwrite_a_newer_rule(self):
         with tempfile.TemporaryDirectory() as folder:

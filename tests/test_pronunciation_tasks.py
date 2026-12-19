@@ -32,20 +32,21 @@ class PronunciationTaskTests(unittest.TestCase):
             # 编辑已有规则是在收窄其范围，不能暗中保留旧的宽泛替换。
             fields = {key: SimpleNamespace(get=Mock(return_value=value)) for key, value in
                       dict(term='干一行', replacement='干一航', reading='', sample='').items()}
-            editor = SimpleNamespace(busy=False, scope=SimpleNamespace(get=lambda: '所有书籍'),
+            editor = object.__new__(PronunciationDialog)
+            editor.__dict__.update(busy=False, scope=SimpleNamespace(get=lambda: '所有书籍'),
                                      book_label='仅本书', directory=directory, fields=fields,
                                      voice=SimpleNamespace(get=lambda: 'test'), current_id=identity,
                                      enabled=SimpleNamespace(get=lambda: True), store=store,
                                      signature=Mock(), form_state=Mock(), refresh=Mock(), update_state=Mock(),
                                      status=SimpleNamespace(set=Mock()), current_items=[], schedule_sentence_preview=Mock())
             editor.draft_rule = lambda: dict(broad, term='干一行', replacement='干一航')
-            self.assertTrue(PronunciationDialog.save(editor))
+            self.assertTrue(editor.save())
             stored = store.load()
             self.assertEqual(len([rule for rule in stored if rule['term'] == '一行']), 0)
             self.assertEqual(len([rule for rule in stored if rule['term'] == '干一行']), 1)
             self.assertEqual(editor.current_id, identity)
             editor.current_id = None  # 再次新建相同词组应更新，不新增重复项。
-            self.assertTrue(PronunciationDialog.save(editor))
+            self.assertTrue(editor.save())
             self.assertEqual(len(store.load()), len(stored))
 
     def test_same_word_multiple_readings_is_one_group(self):

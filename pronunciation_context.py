@@ -3,7 +3,8 @@ import re
 from pathlib import Path
 
 from audio_processor import prepare_reading_text
-from pronunciation_store import apply_rules, rule_matches, text_hash, validate_synthesis_rules
+from pronunciation_store import apply_rules, compile_rule_matcher, rule_matches, text_hash, validate_synthesis_rules
+from qwen_segments import qwen_chapter_excerpt
 
 
 def plain(text):
@@ -37,6 +38,22 @@ def prepared_context(raw, offset, term, bounds=None):
     return normalized, start, anchor, target
 
 
+def validate_reading_target(raw, source, offset, rule, applicable):
+    """写入前确认原文定位和整章朗读都会实际采用本次选择。"""
+    term = rule['term']
+    normalized, _, _, target = prepared_context(raw, offset, term)
+    matcher = compile_rule_matcher(applicable)
+    for text, start, coordinates in ((raw, offset, 'raw'), (normalized, target, 'prepared')):
+        end = start + len(term)
+        matches = matcher(text, source, text_hash(text), coordinates=coordinates)
+        if any(a == start and b == end and r['id'] == rule['id'] for a, b, r in matches):
+            continue
+        blocker = next((r['term'] for a, b, r in matches if a < end and b > start), None)
+        reason = f'此处优先使用“{blocker}”。' if blocker else '此处无法匹配所选词组。'
+        action = '请选中完整词组。' if rule.get('occurrence') else '请选择“仅此处”或重新框选完整词组。'
+        raise ValueError(reason + action)
+
+
 def make_occurrence(directory, source, offset, term):
     if Path(source).name != source:
         raise ValueError('原句章节无效')
@@ -44,6 +61,45 @@ def make_occurrence(directory, source, offset, term):
     normalized, _, _, target = prepared_context(raw, offset, term)
     return dict(source=source, raw_hash=text_hash(raw), prepared_hash=text_hash(normalized),
                 raw_offset=offset, prepared_offset=target, line=raw.count('\n', 0, offset)+1)
+
+
+def qwen_production_preview(directory, finding, rules, *, require_correction=False) -> list[str]:
+    """定位选中文字在实际整章朗读中的模型片段，保留正式切分边界。"""
+    source = finding['source']
+    if Path(source).name != source:
+        raise ValueError('原句章节无效')
+    raw = (Path(directory) / source).read_text(encoding='utf-8-sig')
+    digest = text_hash(raw)
+    if finding.get('source_hash') and finding['source_hash'] != digest:
+        raise ValueError('原文已变化，请重新查找这一处。')
+    term = finding['term']
+    normalized, _, _, start = prepared_context(raw, finding['offset'], term)
+    end = start + len(term)
+    validate_synthesis_rules(rules)
+    reading = prepare_reading_text(raw, '', True, rules, source=source) if rules else normalized
+    # 转换会跳过已有有效替代项的旧位置记录；用同一批有效匹配计算偏移。
+    current = [rule for rule in rules if not (position := rule.get('occurrence')) or position['raw_hash'] == digest]
+    start_shift = end_shift = 0
+    target_corrected = False
+    for left, right, rule in rule_matches(normalized, current, source, text_hash(normalized)):
+        if left >= end:
+            break
+        if not rule['enabled'] or rule.get('use_original'):
+            continue
+        length = len(rule['replacement'])
+        if right <= start:
+            start_shift += length - (right - left)
+        else:
+            target_corrected = True
+            start_shift += min(0, left - start)
+        # 目标与替换范围相交时，试听覆盖整个替换文字。
+        end_shift += length - (min(right, end) - left)
+    if require_correction and not target_corrected:
+        raise ValueError('所选位置暂无生效的纠音，请先填写替代文字或检查匹配范围。')
+    segments = qwen_chapter_excerpt(reading, start + start_shift, end + end_shift)
+    if not segments:
+        raise ValueError('所选文字不在可朗读的正文片段中。')
+    return [segments] if isinstance(segments, str) else segments
 
 
 def sentence_preview(sample, rules, directory='', finding=None):

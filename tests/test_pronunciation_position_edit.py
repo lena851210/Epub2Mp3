@@ -5,10 +5,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from audio_processor import prepare_reading_text
-from pronunciation_check import scan_text
+from pronunciation_check import literal_findings, scan_text
+from pronunciation_choices import original_choice_rule
 from pronunciation_context import make_occurrence
 from pronunciation_dialog import PronunciationDialog
-from pronunciation_store import PronunciationStore, resolve_rules
+from pronunciation_store import PronunciationStore, book_key, resolve_rules
 
 
 class Value:
@@ -52,6 +53,112 @@ class PositionEditTests(unittest.TestCase):
                      'clear_check_selection', 'request_library_locations', 'refresh'):
             setattr(editor, name, Mock())
         return editor
+
+    def crossing_editor(self, folder, old_original=True):
+        editor = self.editor(folder)
+        text = '他站着装死。她站着装死。旁人着装整齐。'
+        Path(folder, '001.txt').write_text(text)
+        items = literal_findings(text, '着装', '001.txt')
+        for i in (0, 2):
+            old = original_choice_rule(folder, items[i], [])
+            if not old_original:
+                old.update(use_original=False, replacement='卓装')
+            editor.store.upsert(old)
+        editor.rules = editor.store.load()
+        editor._source_panel = Mock()
+        editor.version = Value('original')
+        editor.confirmed, editor.update_store = [], None
+        editor.refresh.side_effect = lambda: setattr(editor, 'rules', editor.store.load())
+        editor.current_items = items
+        editor.set_finding_rule(items[0])
+        editor.fields['sample'].set(items[0]['context'])
+        editor._baseline = editor.form_state()
+        editor.sample_text = Mock()
+        editor.sample_text.get.side_effect = lambda start, end: '站着' if start == 'sel.first' else '他'
+        editor.update_occurrence_controls = Mock()
+        self.assertTrue(editor.use_selected_phrase())
+        return editor, text
+
+    def test_crossing_local_original_is_replaced_only_after_confirmation(self):
+        for scope in ('仅此处', '本书相同词组', '所有书籍'):
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as folder:
+                ed, text = self.crossing_editor(folder)
+                ed.fields['replacement'].set('站这')
+                ed.scope.set(scope)
+                before = ed.store.load()
+                self.assertEqual(ed.compose_sentence()[1], '他站这装死。')
+                self.assertEqual(ed.store.load(), before)
+                with patch('pronunciation_dialog.ask_replace_reading', return_value=True) as ask:
+                    self.assertTrue(ed.confirm_choice(), ed.status.get())
+                    ask.assert_called_once()
+                    self.assertIn('着装', ask.call_args.args[1])
+                saved = PronunciationStore(ed.store.path).load()
+                self.assertIn(before[1], saved)
+                self.assertNotIn(before[0], saved)
+                self.assertEqual(ed.compose_sentence()[1], '他站这装死。')
+                spoken = prepare_reading_text(text, '', True, resolve_rules(saved, '', folder), source='001.txt')
+                self.assertEqual(spoken, text.replace('站着', '站这', 1 if scope == ed.here_label else 2))
+                self.assertEqual(Path(folder, '001.txt').read_text(), text)
+
+    def test_cancel_crossing_restores_previous_selection_and_reading(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ed, _ = self.crossing_editor(folder)
+            before = ed.store.path.read_bytes()
+            ed.fields['replacement'].set('站这')
+            with patch('pronunciation_dialog.ask_replace_reading', return_value=False):
+                self.assertFalse(ed.confirm_choice())
+            self.assertEqual(ed.store.path.read_bytes(), before)
+            self.assertEqual(ed.fields['term'].get(), '着装')
+            self.assertEqual(ed.target_offset(), 2)
+            self.assertEqual(ed.version.get(), 'original')
+            self.assertFalse(ed.dirty())
+            self.assertTrue(ed.discard_or_save())
+
+    def test_crossing_local_correction_can_be_reselected_as_original(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ed, text = self.crossing_editor(folder, old_original=False)
+            ed.version.set('original')
+            with patch('pronunciation_dialog.ask_replace_reading', return_value=True) as ask:
+                self.assertTrue(ed.confirm_choice(), ed.status.get())
+                ask.assert_called_once()
+            spoken = prepare_reading_text(text, '', True, resolve_rules(ed.store.load(), '', folder), source='001.txt')
+            self.assertEqual(spoken, '他站着装死。她站着装死。旁人卓装整齐。')
+
+    def test_reselection_keeps_crossing_shared_rule_elsewhere(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ed, text = self.crossing_editor(folder, old_original=False)
+            shared = dict(ed.rules[0], book='')
+            shared.pop('occurrence')
+            ed.store.save([shared])
+            ed.rules = ed.store.load()
+            ed.version.set('original')
+            with patch('pronunciation_dialog.ask_replace_reading') as ask:
+                self.assertTrue(ed.confirm_choice(), ed.status.get())
+                ask.assert_not_called()
+            self.assertIn(shared, ed.store.load())
+            spoken = prepare_reading_text(text, '', True, resolve_rules(ed.store.load(), '', folder), source='001.txt')
+            self.assertEqual(spoken, '他站着装死。她站卓装死。旁人卓装整齐。')
+
+    def test_blocked_shared_change_does_not_save_or_remove_existing_records(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ed = self.editor(folder)
+            ed._source_panel = Mock()
+            ed.version, ed.confirmed = Value('corrected'), []
+            phrase = literal_findings(self.text, '要强留', '001.txt')[0]
+            longer = original_choice_rule(folder, phrase, [])
+            longer.pop('occurrence')
+            ed.store.upsert(longer)
+            ed.rules = ed.store.load()
+            ed.refresh.side_effect = lambda: setattr(ed, 'rules', ed.store.load())
+            ed.fields['replacement'].set('抢留')
+            self.assertTrue(ed.confirm_choice(), ed.status.get())
+            before = ed.store.path.read_bytes()
+            ed.scope.set(ed.book_label)
+            self.assertFalse(ed.confirm_choice())
+            self.assertIn('要强留', ed.status.get())
+            self.assertIn('仅此处', ed.status.get())
+            self.assertEqual(ed.store.path.read_bytes(), before)
+            self.assertTrue(ed.dirty())
 
     def test_local_draft_can_cancel_navigation_without_changing_its_target(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -137,6 +244,83 @@ class PositionEditTests(unittest.TestCase):
             editor.check_panel.correction_for.return_value = local
             editor.set_finding_rule(editor.current_items[0])
             self.assertEqual(editor.current_id, 'first')
+
+    def test_reopening_a_result_restores_the_saved_shared_scope(self):
+        for all_books in (True, False):
+            with self.subTest(all_books=all_books), tempfile.TemporaryDirectory() as folder:
+                editor = self.editor(folder)
+                editor.refresh.side_effect = lambda: setattr(editor, 'rules', editor.store.load())
+                editor.clear_library_selection = Mock()
+                items = editor.current_items + literal_findings(self.text, '也', '001.txt')
+                scope = '所有书籍' if all_books else editor.book_label
+                editor.scope.set(scope)
+                editor.fields['replacement'].set('抢留')
+                self.assertTrue(editor.save(preserve_location=True))
+                saved = editor.store.load()
+                panel = Mock()
+                self.assertTrue(editor.load_manual_locations(items, 2, panel=panel))
+                self.assertEqual(editor.scope.get(), editor.here_label)
+                self.assertTrue(editor.load_manual_locations(items, 0, panel=panel))
+                self.assertEqual(editor.scope.get(), scope)
+                self.assertEqual(editor.current_id, saved[0]['id'])
+                self.assertFalse(editor.dirty())
+                self.assertEqual(editor.store.load(), saved)
+                other_book = Path(folder, 'other-book')
+                rules = resolve_rules(saved, '', other_book)
+                spoken = prepare_reading_text(self.text, 'voice', True, rules, source='001.txt')
+                self.assertEqual(spoken, self.text.replace('强留', '抢留') if all_books else self.text)
+
+    def test_promoting_local_over_book_and_global_is_one_confirmed_change(self):
+        with tempfile.TemporaryDirectory() as folder:
+            editor = self.editor(folder)
+            editor._source_panel = Mock()
+            editor.refresh.side_effect = lambda: setattr(editor, 'rules', editor.store.load())
+            for scope, text in [('所有书籍', '抢留'), (editor.book_label, '墙留'), (editor.here_label, '蔷留')]:
+                editor.scope.set(scope)
+                editor.fields['replacement'].set(text)
+                self.assertTrue(editor.save(preserve_location=True))
+            before = editor.store.load()
+            self.assertEqual(len(before), 3)
+            editor.scope.set('所有书籍')
+            self.assertEqual(editor.compose_sentence()[1], '她要蔷留。')
+            with patch('pronunciation_dialog.ask_replace_reading', return_value=False) as ask:
+                self.assertFalse(editor.save(preserve_location=True))
+                self.assertIn('墙留', ask.call_args.args[1])
+                self.assertIn('抢留', ask.call_args.args[1])
+            self.assertFalse(editor.dirty())
+            self.assertEqual(editor.scope.get(), editor.here_label)
+            self.assertEqual(editor.store.load(), before)
+            editor.scope.set('所有书籍')
+            with patch('pronunciation_dialog.ask_replace_reading', return_value=True) as ask:
+                self.assertTrue(editor.save(preserve_location=True))
+                ask.assert_called_once()
+            self.assertEqual(len(editor.store.load()), 1)
+            for book in (folder, Path(folder, 'other')):
+                rules = resolve_rules(editor.store.load(), '', book)
+                self.assertEqual(prepare_reading_text(self.text, 'voice', True, rules, source='001.txt'),
+                                 self.text.replace('强留', '蔷留'))
+
+    def test_local_or_book_override_preserves_the_global_rule(self):
+        for local in (True, False):
+            with self.subTest(local=local), tempfile.TemporaryDirectory() as folder:
+                editor = self.editor(folder)
+                editor.refresh.side_effect = lambda: setattr(editor, 'rules', editor.store.load())
+                editor.clear_library_selection = Mock()
+                editor.scope.set('所有书籍')
+                editor.fields['replacement'].set('抢留')
+                self.assertTrue(editor.save(preserve_location=True))
+                global_rule = editor.store.load()[0]
+                self.assertTrue(editor.load_manual_locations(editor.current_items, 0, panel=Mock()))
+                editor.scope.set(editor.here_label if local else editor.book_label)
+                editor.fields['replacement'].set('蔷留')
+                self.assertTrue(editor.save(preserve_location=True))
+                saved = editor.store.load()
+                self.assertIn(global_rule, saved)
+                self.assertEqual(len(saved), 2)
+                self.assertEqual(saved[1]['book'], book_key(folder))
+                rules = resolve_rules(saved, '', folder)
+                spoken = prepare_reading_text(self.text, 'voice', True, rules, source='001.txt')
+                self.assertEqual(spoken, '她要蔷留。他也抢留。' if local else '她要蔷留。他也蔷留。')
 
     def test_same_saved_position_without_optional_line_metadata_is_edited_in_place(self):
         with tempfile.TemporaryDirectory() as folder:

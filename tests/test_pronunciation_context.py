@@ -4,12 +4,13 @@ import unittest
 from pathlib import Path
 
 from audio_processor import prepare_reading_text
-from pronunciation_context import make_occurrence, sentence_preview
+from pronunciation_context import make_occurrence, qwen_production_preview, sentence_preview
 from pronunciation_locations import find_rule_locations
 from pronunciation_review import review_tasks
 from pronunciation_scan_dialog import scan_book_groups
-from pronunciation_store import PronunciationStore, apply_rules, book_key, resolve_rules, validate_synthesis_rules
+from pronunciation_store import PronunciationStore, apply_rules, book_key, resolve_rules, text_hash, validate_synthesis_rules
 from pronunciation_readings import contextual_pinyin
+from qwen_segments import MODEL_SEGMENT_LIMIT, qwen_chapter_chunks, split_qwen_text
 
 
 def rule(term, replacement, **changes):
@@ -47,6 +48,45 @@ class ContextCorrectionTests(unittest.TestCase):
             self.assertEqual(original, finding['context'])
             self.assertEqual(len(effects), 2)
             self.assertLessEqual(len(preview), 500)
+
+    def test_qwen_production_preview_keeps_chapter_boundaries_after_earlier_correction(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = '025.txt'
+            term = '没齿难忘'
+            text = '引子' + term + '云' * 488 + term + '山路。'
+            path = Path(folder, source)
+            path.write_text(text, encoding='utf-8')
+            offset = text.rindex(term)
+            finding = dict(source=source, term=term, offset=offset, source_hash=text_hash(text))
+            rules = [rule('引子', '这是一段引子'),
+                     rule(term, '莫齿难忘', book=book_key(folder),
+                          occurrence=make_occurrence(folder, source, offset, term))]
+
+            reading = prepare_reading_text(text, '', True, rules, source=source)
+            self.assertEqual(reading.index(term), len('这是一段引子'))
+            chapter_segments = [segment for chunk in qwen_chapter_chunks(reading)
+                                for segment in split_qwen_text(chunk, MODEL_SEGMENT_LIMIT)]
+            preview = qwen_production_preview(folder, finding, rules)
+
+            self.assertEqual(preview, chapter_segments[-2:])
+            self.assertEqual(preview, ['云' * 18 + '莫齿', '难忘山路。'])
+            self.assertEqual(path.read_text(encoding='utf-8'), text)
+            self.assertEqual(list(Path(folder).iterdir()), [path])
+
+    def test_qwen_production_preview_rejects_an_outdated_finding(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = '025.txt'
+            text = '这份恩情，我没齿难忘。'
+            path = Path(folder, source)
+            path.write_text(text, encoding='utf-8')
+            term = '没齿难忘'
+            finding = dict(source=source, term=term, offset=text.index(term), source_hash=text_hash(text))
+            self.assertEqual(qwen_production_preview(folder, finding, []), [text])
+
+            # 新章节内容会改变切分，因此即使所选词仍在原处，也需要重新定位。
+            path.write_text(text + '他笑着点了点头。', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, '原文已变化'):
+                qwen_production_preview(folder, finding, [])
 
     def test_two_local_characters_can_coexist_without_changing_other_readings(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -127,4 +167,4 @@ class ContextCorrectionTests(unittest.TestCase):
             local = rule('降', '祥', book=book_key(folder), occurrence=make_occurrence(folder, '025.txt', self.sentence.index('降'), '降'))
             store.upsert(local)
             self.assertEqual(store.path.with_name('rules.json.v2.bak').read_text(), original)
-            self.assertEqual(json.loads(store.path.read_text())['version'], 3)
+            self.assertEqual(json.loads(store.path.read_text())['version'], 6)

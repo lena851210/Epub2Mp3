@@ -15,6 +15,23 @@ def rule(term='好恶', replacement='耗务', **kwargs):
 
 
 class PronunciationStoreTests(unittest.TestCase):
+    def test_engine_edits_preserve_legacy_rule_in_other_engine(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'rules.json'
+            old = rule(id='old')
+            path.write_text(json.dumps(dict(version=5, rules=[old])))
+            edge, qwen = PronunciationStore(path), PronunciationStore(path, 'Qwen')
+            self.assertEqual(edge.load(), qwen.load())
+            edge.upsert(dict(old, replacement='耗物'))
+            self.assertEqual(qwen.load()[0]['replacement'], old['replacement'])
+            self.assertEqual(edge.load()[0]['replacement'], '耗物')
+            qwen.delete(qwen.load()[0]['id'])
+            self.assertEqual(qwen.load(), [])
+            self.assertEqual(edge.load()[0]['replacement'], '耗物')
+            qwen.upsert(rule(replacement='耗悟'))
+            self.assertEqual(qwen.load()[0]['replacement'], '耗悟')
+            self.assertEqual(edge.load()[0]['replacement'], '耗物')
+
     def test_roundtrip_and_builtin_disable(self):
         with tempfile.TemporaryDirectory() as directory:
             store=PronunciationStore(Path(directory)/'rules.json')

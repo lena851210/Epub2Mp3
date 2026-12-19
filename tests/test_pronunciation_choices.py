@@ -86,11 +86,11 @@ class VersionChoiceTests(unittest.TestCase):
     def test_v3_is_backed_up_exactly_before_first_original_choice(self):
         with tempfile.TemporaryDirectory() as folder:
             book, _, store, items = self.fixture(folder)
-            store.upsert(correction())
+            store.path.write_text(json.dumps(dict(version=3, rules=[correction()])))
             before = store.path.read_bytes()
             self.assertEqual(json.loads(before)['version'], 3)
             store.upsert(original_choice_rule(book, items[0], store.load()))
-            self.assertEqual(json.loads(store.path.read_bytes())['version'], 4)
+            self.assertEqual(json.loads(store.path.read_bytes())['version'], 6)
             self.assertEqual(store.path.with_name('rules.json.v3.bak').read_bytes(), before)
             self.assertEqual(len(store.load()), 2)
 
@@ -109,6 +109,7 @@ class VersionChoiceTests(unittest.TestCase):
     def test_existing_different_backup_is_kept_and_current_v3_is_backed_up_separately(self):
         with tempfile.TemporaryDirectory() as folder:
             book, _, store, items = self.fixture(folder)
+            store.path.write_text(json.dumps(dict(version=3, rules=[])))
             previous_backup = store.path.with_name('rules.json.v3.bak')
             previous_backup.write_bytes(b'older backup')
             before = store.path.read_bytes()

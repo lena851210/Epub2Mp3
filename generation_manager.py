@@ -4,6 +4,7 @@
 """
 
 import os
+import logging
 import shutil
 from contextlib import ExitStack
 import time
@@ -25,7 +26,8 @@ from pronunciation_store import resolve_rules, validate_synthesis_rules
 from epub_processor import find_saved_epub_cover, find_saved_epub_metadata
 from models import TTSRequestStopped, TTSResult, VOICE_MAPPING
 from qwen_segments import qwen_chapter_chunks
-from qwen_resume_cache import CACHE_NAME, cache_lock
+from qwen_resume_cache import CACHE_NAME, cache_lock, prune_cache
+from ui_dialogs import ask_existing_audio
 
 
 def classify_task_status(status_text: str) -> Optional[str]:
@@ -99,7 +101,8 @@ class GenerationMixin:
             return
         from correction_updates import CorrectionUpdateStore
         try:
-            CorrectionUpdateStore(dictionary.path.with_name('pronunciation_audio_updates.json')).generated(
+            engine = 'Qwen' if getattr(self, 'task_qwen_options', None) is not None else 'Edge'
+            CorrectionUpdateStore(dictionary.path.with_name('pronunciation_audio_updates.json'), engine).generated(
                 directory, out_dir, filename, text, voice_profile=getattr(self, 'task_voice_profile', None), archive=archive)
         except (OSError, ValueError) as error:
             # 音频已成功发布；清单写入失败不能把成功音频误报为生成失败。
@@ -505,11 +508,7 @@ class GenerationMixin:
                         messagebox.showerror('无法确认同名音频', str(error), parent=self.root)
                         return False
                     else:
-                        replace = messagebox.askyesnocancel(
-                            '发现同名音频',
-                            f'本次勾选的章节中有 {len(conflicts)} 个已有 MP3。\n\n'
-                            '是：生成成功后备份并替换。\n否：跳过已有音频。\n取消：返回章节列表。',
-                            default='no', parent=self.root)
+                        replace = ask_existing_audio(self.root, len(conflicts), len(files) - len(conflicts))
                         if replace is None:
                             return False
                         if replace:
@@ -596,7 +595,9 @@ class GenerationMixin:
         try:
             with ExitStack() as stack:
                 if self.task_qwen_options:
-                    output_dir = self.get_audio_output_dir()
+                    plan = self.task_rebuild_plan
+                    output_dir = plan.out_dir if plan is not None else self.get_audio_output_dir()
+                    source_dir = plan.directory if plan is not None else Path(self.txt_dir.get())
                     try:
                         if not output_dir:
                             raise OSError('未找到输出目录。')
@@ -605,6 +606,8 @@ class GenerationMixin:
                         stack.enter_context(cache_lock(cache_root))
                     except OSError:
                         self._qwen_cache_unavailable = True
+                    else:
+                        self._prune_qwen_cache(cache_root, source_dir)
                     batch = getattr(self.qwen, 'batch', None)
                     if batch:
                         stack.enter_context(batch())
@@ -637,6 +640,18 @@ class GenerationMixin:
                 self.root.after(0, finish)
             except Exception:
                 pass
+
+    def _prune_qwen_cache(self, cache_root, source_dir):
+        voice_names = {reference.output_suffix: name for name, reference in self._qwen_voices.items()}
+
+        def voice_assets(identity):
+            voice = voice_names.get(identity)
+            return self._qwen_cache_assets(voice) if voice is not None else None
+
+        try:
+            prune_cache(cache_root, source_dir, self.prepare_task_reading_text, voice_assets, lambda: self.stop_flag)
+        except OSError as error:
+            logging.getLogger(__name__).debug('Skipping automatic cache cleanup: %s', error)
 
     def reset_overall_progress(self):
         """开始新任务时重置总体进度。"""
@@ -691,11 +706,11 @@ class GenerationMixin:
         plan = getattr(self, 'task_rebuild_plan', None)
         if plan is not None:
             title = '章节重做已停止' if stopped else '章节重做结果'
-            if any(entry.old_fingerprint is not None
-                   and classify_task_status(self.task_statuses.get(entry.filename, '')) == 'success'
-                   for entry in plan.entries):
-                label = '旧音频与纠音记录' if plan.replace_original else '纠音版音频与记录'
-                body += f'\n\n{label}：\n{plan.backup_dir}'
+            if not plan.replace_original and any(
+                    entry.old_fingerprint is not None
+                    and classify_task_status(self.task_statuses.get(entry.filename, '')) == 'success'
+                    for entry in plan.entries):
+                body += f'\n\n纠音版音频与记录：\n{plan.backup_dir}'
         if getattr(self, 'audio_update_warnings', None):
             body += '\n\n音频已生成，但更新清单未能保存：\n' + '\n'.join(self.audio_update_warnings)
 
@@ -802,15 +817,14 @@ class GenerationMixin:
                     staged = build_output_path(staging, [filename], 1)
                     if not self.get_mp3_duration_str(staged):
                         raise ValueError('新音频无法读取时长，原音频已保留')
-                    backup = publish_rebuilt_chapter(plan, entry, staged, stop_check=lambda: self.stop_flag)
+                    archive = publish_rebuilt_chapter(plan, entry, staged, stop_check=lambda: self.stop_flag)
                 for cache_dir in resume_completed:
                     shutil.rmtree(cache_dir, ignore_errors=True)
-                archive = backup if not plan.replace_original else None
                 self.record_generated_reading(plan.directory, plan.out_dir, filename, text, archive=archive)
                 if archive:
                     details = '纠音版已存入纠音备份'
-                elif backup:
-                    details = '旧音频已备份并替换'
+                elif entry.old_fingerprint is not None:
+                    details = '已覆盖原音频'
                 else:
                     details = '已生成新音频'
                 self.set_file_status(filename, (completed[-1] if completed else '已完成') + f'；{details}', spinning=False)

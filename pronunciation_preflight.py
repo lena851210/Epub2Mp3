@@ -4,17 +4,17 @@ import queue
 import threading
 from pathlib import Path
 
-from pronunciation_choices import location_states
-from pronunciation_lexicon import audition_groups
+from pronunciation_memory import review_history, review_settings
 from pronunciation_review_store import ReviewStore
-from pronunciation_scan_dialog import scan_book_groups
+from pronunciation_scan_dialog import scan_book_groups, sample_review
 
 
-def pending_auditions(groups, rules, directory, confirmed):
-    items = [item for group in groups for item in group]
-    states = location_states(items, rules, directory, confirmed)
-    return [row for row in audition_groups(groups, states, limit=0, contextual_only=True)
-            if not row['done']][:30]
+def pending_samples(samples):
+    return [row for row in samples if not row['done'] and not row['remembered']][:30]
+
+
+def pending_auditions(groups, rules, directory, confirmed, history=None):
+    return pending_samples(sample_review(groups, rules, directory, confirmed, history).samples)
 
 
 class PronunciationPreflight:
@@ -45,6 +45,9 @@ class PronunciationPreflight:
                  for item in entries if item['text'] is not None]
         digest = hashlib.sha256()
         digest.update(self.directory.encode())
+        settings = review_settings(self.app)
+        store = self.app.pronunciation_store
+        digest.update(settings[0].encode())
         for name, text in texts:
             digest.update(name.encode()+b'\0'+hashlib.sha256(text.encode()).digest())
         self.signature = digest.hexdigest()
@@ -52,7 +55,8 @@ class PronunciationPreflight:
         self.update_button()
         def worker():
             try:
-                groups = scan_book_groups(directory, cancel=cancel, texts=texts)
+                history = review_history(store.load(), *settings, directory=directory)
+                groups = scan_book_groups(directory, cancel=cancel, texts=texts, history=history)
                 self.events.put((revision, groups, ''))
             except Exception as error:
                 self.events.put((revision, [], str(error)))
@@ -98,7 +102,8 @@ class PronunciationPreflight:
             return []
         rules = self.app.pronunciation_store.load()
         confirmed = ReviewStore(self.app.pronunciation_store.path.with_name('pronunciation_reviews.json')).confirmed(self.directory)
-        return pending_auditions(self.groups, rules, self.directory, confirmed)
+        history = review_history(rules, *review_settings(self.app), directory=self.directory)
+        return pending_auditions(self.groups, rules, self.directory, confirmed, history)
 
     def update_button(self, count=None):
         if self.running:

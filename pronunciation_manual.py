@@ -35,22 +35,28 @@ class ManualCorrectionPanel:
         self.revision, self.job, self.rebuilding = 0, None, False
         self.cancel = threading.Event()
         parent.columnconfigure(0, weight=1)
-        parent.rowconfigure(3, weight=1)
-        ttk.Label(parent, text='查找字词').grid(row=0, column=0, columnspan=2, sticky='w', pady=(8, 4))
+        parent.rowconfigure(2, weight=1)
         self.query = tk.StringVar()
         self.entry = ttk.Entry(parent, textvariable=self.query, width=18)
-        self.entry.grid(row=1, column=0, sticky='ew')
+        self.entry.grid(row=0, column=0, sticky='ew', pady=(8, 0))
+        self.query_hint = ttk.Label(self.entry, text='查找字词（留空查看读音候选）', foreground='#767676',
+                                   background=ttk.Style(parent).lookup('TEntry', 'fieldbackground') or 'white')
+        self.query_hint.bind('<Button-1>', lambda _event: self.entry.focus_set())
+        self.entry.bind('<FocusIn>', lambda _event: self.query_hint.place_forget())
+        self.entry.bind('<FocusOut>', self.update_query_hint)
+        self.query.trace_add('write', self.update_query_hint)
+        self.update_query_hint()
         self.entry.bind('<Return>', lambda _event: self.search())
         self.search_btn = ttk.Button(parent, text='查找', command=self.search)
-        self.search_btn.grid(row=1, column=1, padx=(6, 0))
+        self.search_btn.grid(row=0, column=1, padx=(6, 0), pady=(8, 0))
         self.chapter = tk.StringVar(value='全部章节')
         chapters = ['全部章节'] + [path.name for path in sorted(Path(editor.directory).glob('*.txt'))] if editor.directory else ['全部章节']
         filters = ttk.Frame(parent)
-        filters.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(8, 10))
+        filters.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(8, 10))
         filters.columnconfigure(0, weight=1)
         self.chapter_combo = ttk.Combobox(filters, textvariable=self.chapter, values=chapters, state='readonly', width=16)
         self.chapter_combo.grid(row=0, column=0, sticky='ew')
-        self.chapter_combo.bind('<<ComboboxSelected>>', lambda _event: self.search())
+        self.chapter_combo.bind('<<ComboboxSelected>>', lambda _event: self.search() if self.query.get().strip() else None)
         self.approval = tk.StringVar(value='核准：全部')
         self.approval_combo = ttk.Combobox(filters, textvariable=self.approval,
             values=['核准：全部', '未审核', '已核准', '遵循记录'], state='readonly', width=10)
@@ -58,7 +64,7 @@ class ManualCorrectionPanel:
         self.approval_combo.bind('<<ComboboxSelected>>', self.filter_results)
         self._applied_approval = self.approval.get()
         table = ttk.Frame(parent)
-        table.grid(row=3, column=0, columnspan=2, sticky='nsew')
+        table.grid(row=2, column=0, columnspan=2, sticky='nsew')
         table.columnconfigure(0, weight=1)
         table.rowconfigure(0, weight=1)
         self.listing = ttk.Treeview(table, columns=('term', 'chapter', 'reading', 'status'), show='headings', selectmode='browse', height=10)
@@ -70,24 +76,38 @@ class ManualCorrectionPanel:
         scrollbar.grid(row=0, column=1, sticky='ns')
         self.listing.configure(yscrollcommand=scrollbar.set)
         self.listing.bind('<<TreeviewSelect>>', self.select)
-        self.status = tk.StringVar(value='输入听到读错的字词，按回车查找。')
-        ttk.Label(parent, textvariable=self.status, wraplength=330).grid(row=4, column=0, columnspan=2, sticky='w', pady=(8, 0))
+        self.status = tk.StringVar()
+        ttk.Label(parent, textvariable=self.status, wraplength=330).grid(row=3, column=0, columnspan=2, sticky='w', pady=(8, 0))
+
+    def update_query_hint(self, *_args):
+        if not self.query.get() and self.entry.focus_get() != self.entry:
+            self.query_hint.place(x=6, rely=.5, anchor='w')
+        else:
+            self.query_hint.place_forget()
 
     def search(self):
         query = self.query.get().strip()
         if not self.editor.directory or not Path(self.editor.directory).is_dir():
             self.status.set('请先在主界面选择本书 TXT 目录。')
             return
-        if not query or len(query) > 80:
+        if len(query) > 80:
             self.status.set('请输入 1～80 字的原文字词或短句。')
+            return
+        chapter = '' if self.chapter.get() == '全部章节' else self.chapter.get()
+        if not query:
+            self.close()
+            self.revision += 1
+            self.editor.notebook.select(self.editor.check_tab)
+            self.parent.after_idle(self.editor.check_panel.show_candidates, chapter)
             return
         if not self.editor.discard_or_save():
             return
+        # 用户已发起新查找，丢弃先前词库定位的迟到结果。
+        self.editor._location_revision += 1
         self.cancel.set()
         self.cancel = threading.Event()
         self.revision += 1
         revision, cancel = self.revision, self.cancel
-        chapter = '' if self.chapter.get() == '全部章节' else self.chapter.get()
         self.status.set('正在查找原文…')
         def worker():
             try:
@@ -128,6 +148,9 @@ class ManualCorrectionPanel:
             return
         position = int(selected[0])
         current = self.editor.current_items[self.editor.occurrence_position] if self.editor.current_items else None
+        if (not current and self.editor._library_rule_id
+                and self.results[position].get('rule_id') == self.editor._library_rule_id):
+            return  # 词库还在刷新位置，旧列表的选中事件不能重新加载已停用的规则。
         if current and current['review_id'] == self.results[position]['review_id'] and self.editor._source_panel is self:
             return
         if not self.editor.load_manual_locations(self.results, position, panel=self):

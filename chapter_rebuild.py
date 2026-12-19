@@ -1,7 +1,6 @@
 """单章 MP3 重做计划与安全发布；旧文件在新音频成功前保持不变。"""
 import os
 import re
-import shutil
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -13,6 +12,7 @@ from tkinter import simpledialog, ttk
 
 from audio_processor import build_output_path, find_existing_outputs_for_txt, get_original_chapter_number
 from pronunciation_store import validate_synthesis_rules
+from ui_dialogs import ask_existing_audio
 
 
 ORGANIZED_AUDIO_NOTICE = ('按目标时长生成的合并、拆分 MP3，暂不支持纠音后更新。\n'
@@ -201,55 +201,30 @@ def publish_rebuilt_chapter(plan, entry, staged_path, stop_check=lambda: False):
         os.link(staged_path, entry.output)  # 独占创建，不能覆盖确认后新出现的文件。
         staged_path.unlink()
         return None
+    if plan.replace_original:
+        os.replace(staged_path, entry.output)
+        return None
 
     report = correction_report(plan, entry, raw)
     plan.backup_dir.mkdir(parents=True, exist_ok=True)
     if plan.backup_dir.is_symlink():
         raise ValueError('纠音备份目录是链接，请改用普通目录。')
     backup, record = backup_pair_paths(plan.backup_dir, entry.output)
-    if not plan.replace_original:
-        record_created = False
-        audio_created = False
-        try:
-            with record.open('x', encoding='utf-8') as saved:
-                record_created = True
-                saved.write(report)
-            read_planned_chapter(plan, entry)
-            if stop_check():
-                raise InterruptedError('已停止，原音频已保留')
-            os.link(staged_path, backup)
-            audio_created = True
-            staged_path.unlink()
-        except Exception:
-            if audio_created:
-                backup.unlink(missing_ok=True)
-            if record_created:
-                record.unlink(missing_ok=True)
-            raise
-        return backup
-    backup_created = False
-    try:
-        with entry.output.open('rb') as old, backup.open('xb') as saved:
-            backup_created = True
-            shutil.copyfileobj(old, saved)
-        shutil.copystat(entry.output, backup)
-    except Exception:
-        if backup_created:
-            backup.unlink(missing_ok=True)
-        raise
-
     record_created = False
+    audio_created = False
     try:
         with record.open('x', encoding='utf-8') as saved:
             record_created = True
             saved.write(report)
-        # 写完备份和记录，再确认原音频仍是刚才校验的版本。
-        if fingerprint(entry.output) != entry.old_fingerprint:
-            raise ValueError('备份期间原音频发生变化，已停止替换')
+        read_planned_chapter(plan, entry)
         if stop_check():
             raise InterruptedError('已停止，原音频已保留')
-        os.replace(staged_path, entry.output)
+        os.link(staged_path, backup)
+        audio_created = True
+        staged_path.unlink()
     except Exception:
+        if audio_created:
+            backup.unlink(missing_ok=True)
         if record_created:
             record.unlink(missing_ok=True)
         raise
@@ -324,9 +299,9 @@ class RebuildChaptersDialog(simpledialog.Dialog):
         self.locate_btn.pack(anchor='e', pady=(4, 0))
         self.details_table.bind('<<TreeviewSelect>>', lambda _event: self.locate_btn.configure(
             state='normal' if self.details_table.selection() else 'disabled'))
-        self.backup_label = ttk.Label(master, text='已有音频的章节会把新版 MP3 和纠音记录存入“纠音备份”，主目录的音频保留。', wraplength=620)
-        self.backup_label.pack(anchor='w', pady=(10, 4))
-        ttk.Label(master, text='Edge TTS 需要联网，将发送勾选章节的朗读正文。', foreground='#555555').pack(anchor='w')
+        self.engine_label = ttk.Label(master, text='Edge TTS 需要联网，将发送本次生成章节的朗读正文。' if
+                                      self.plan.qwen_options is None else 'Qwen 在本机生成音频。', foreground='#555555')
+        self.engine_label.pack(anchor='w', pady=(10, 4))
         self.message = tk.StringVar(value=self.selection_summary())
         ttk.Label(master, textvariable=self.message).pack(anchor='w', pady=5)
         rows = self.table.get_children()
@@ -366,7 +341,7 @@ class RebuildChaptersDialog(simpledialog.Dialog):
         if not changes:
             self.detail_panel.pack_forget()
             return
-        self.detail_panel.pack(fill='both', expand=True, before=self.backup_label)
+        self.detail_panel.pack(fill='both', expand=True, before=self.engine_label)
         self.details_table.heading('change', text=heading)
         for index, change in enumerate(changes):
             self.details_table.insert('', 'end', iid=str(index), values=(f"第 {change['line']} 行", f"{change['before']} → {change['after']}"))
@@ -415,7 +390,22 @@ class RebuildChaptersDialog(simpledialog.Dialog):
         if not self.selected:
             self.message.set('请至少勾选一章。')
             return False
+        plan = self.plan.select(self.selected)
+        missing = [entry.filename for entry in plan.entries if entry.old_fingerprint is None]
+        existing = len(plan.entries) - len(missing)
+        if existing:
+            try:
+                overwrite = ask_existing_audio(self, existing, len(missing))
+            finally:
+                self.grab_set()
+            if overwrite is None:
+                return False
+            if not overwrite:
+                if not missing:
+                    self.message.set('已选章节都有音频。请勾选首次生成的章节，或选择覆盖。')
+                    return False
+                plan = plan.select(missing)
+            else:
+                plan = replace(plan, replace_original=True)
+        self.result = plan
         return True
-
-    def apply(self):
-        self.result = self.plan.select(self.selected)

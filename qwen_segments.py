@@ -42,10 +42,14 @@ def qwen_chapter_excerpt(text, start=None, end=None):
     selected = []
     for chunk in split_qwen_text(text.strip(), limit=CHAPTER_CHUNK_LIMIT):
         chunk_end = offset + len(chunk)
-        if chunk.strip() and (start is None or chunk_end > start):
+        if end is not None and offset >= end:
+            break
+        if has_spoken_content(chunk) and (start is None or chunk_end > start):
             for segment in split_qwen_text(chunk, limit=MODEL_SEGMENT_LIMIT):
                 boundary = offset + len(segment)
-                if segment.strip() and (start is None or start < boundary):
+                if end is not None and offset >= end:
+                    break
+                if has_spoken_content(segment) and (start is None or start < boundary):
                     selected.append(segment)
                     if end is None or end <= boundary:
                         return selected[0] if len(selected) == 1 else selected

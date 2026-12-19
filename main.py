@@ -32,14 +32,13 @@ from models import (
 )
 from pronunciation_store import PronunciationStore, resolve_rules, book_key
 from correction_updates import CorrectionUpdateStore
-from audio_processor import prepare_reading_text
+from audio_processor import build_output_path, prepare_reading_text
 from qwen_engine import (
     QwenEngine, QWEN_VOICE, QWEN_VOICES, QWEN_AUDIO_DEFAULTS, QWEN_AUDIO_LIMITS,
     load_voice_references,
     save_voice_reference, read_voice_description, update_voice_reference, archive_voice_reference,
 )
 from qwen_segments import qwen_chapter_excerpt
-from qwen_resume_cache import CACHE_NAME, asset_hash, cache_lock, scan_cache
 from qwen_voice_picker import QwenVoicePicker
 
 from epub_processor import convert_epub_to_txt
@@ -83,7 +82,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         self.duration_estimator = DurationEstimator(BASE_WORDS_PER_MINUTE)
 
         self.root, self.drag_and_drop_available = self._create_root_window()
-        self.root.title("EPUB to MP3 - V2.3.0")
+        self.root.title("EPUB to MP3 - V2.3.1")
         self.root.geometry("960x680")
         self.root.minsize(720, 560)
         self.stop_flag = False
@@ -214,23 +213,23 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
 
         left_info = ttk.Frame(topbar)
         left_info.grid(row=0, column=0, sticky="w")
-        ttk.Label(left_info, text="TXT列表（双击名称可预览）").pack(side="left", padx=(0, 12))
+        ttk.Label(left_info, text="TXT列表（双击行可预览）").pack(side="left", padx=(0, 12))
 
         mid_actions = ttk.Frame(topbar)
-        mid_actions.grid(row=0, column=1, sticky="w")
+        mid_actions.grid(row=0, column=1, sticky="ew")
 
-        self.chapter_selection_buttons = []
         for label, command, padding in (
-            ("【全选】", self.select_all_files, 6),
-            ("【全不选】", self.unselect_all_files, 6),
-            ("【反选】", self.invert_selection, 10),
+            ("全选", self.select_all_files, 6),
+            ("全不选", self.unselect_all_files, 6),
+            ("反选", self.invert_selection, 10),
         ):
             button = ttk.Button(mid_actions, text=label, command=command, style="Toolbutton", width=8)
             button.pack(side="left", padx=(0, padding))
-            self.chapter_selection_buttons.append(button)
 
         self.files_info_var = tk.StringVar(value="当前目录未加载")
-        ttk.Label(mid_actions, textvariable=self.files_info_var, foreground="#666").pack(side="left")
+        files_info = ttk.Label(mid_actions, textvariable=self.files_info_var, foreground="#666")
+        files_info.pack(side="left", fill="x", expand=True)
+        files_info.bind("<Configure>", lambda event: files_info.configure(wraplength=event.width))
 
         right_main_action = ttk.Frame(topbar)
         right_main_action.grid(row=0, column=2, sticky="e")
@@ -257,12 +256,12 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         self.setup_chapter_view()
 
         self.files_tree.column("#0", width=52, minwidth=44, anchor="center", stretch=False)
-        self.files_tree.column("name", width=330, minwidth=250, anchor="w", stretch=True)
-        self.files_tree.column("est", width=90, minwidth=82, anchor="center", stretch=False)
-        self.files_tree.column("size", width=80, minwidth=78, anchor="center", stretch=False)
-        self.files_tree.column("chars", width=80, minwidth=78, anchor="center", stretch=False)
-        self.files_tree.column("status", width=145, minwidth=140, anchor="center", stretch=False)
-        self.files_tree.column("progress", width=95, minwidth=90, anchor="center", stretch=False)
+        self.files_tree.column("name", width=330, minwidth=120, anchor="w", stretch=True)
+        self.files_tree.column("est", width=90, minwidth=64, anchor="center", stretch=False)
+        self.files_tree.column("size", width=80, minwidth=62, anchor="center", stretch=False)
+        self.files_tree.column("chars", width=80, minwidth=48, anchor="center", stretch=False)
+        self.files_tree.column("status", width=145, minwidth=90, anchor="center", stretch=False)
+        self.files_tree.column("progress", width=95, minwidth=60, anchor="center", stretch=False)
 
         vsb = ttk.Scrollbar(files_lf, orient="vertical", command=self.files_tree.yview)
         hsb = ttk.Scrollbar(files_lf, orient="horizontal", command=self.files_tree.xview)
@@ -288,6 +287,8 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
 
         self.files_tree.bind("<Double-1>", self.on_tree_double_click)
         self.files_tree.bind("<Button-1>", self._on_tree_click)
+        self.files_tree.bind("<Shift-Button-1>", self._on_tree_shift_click)
+        self.files_tree.bind("<Shift-Double-1>", self._on_tree_shift_click)
         self.files_tree.bind("<Button-3>", self.show_chapter_audio_menu)
         if platform.system() == 'Darwin':
             self.files_tree.bind("<Button-2>", self.show_chapter_audio_menu)
@@ -523,9 +524,9 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
             width=16,
             style="App.TButton",
         ).pack(side="left")
-        self.resume_cache_btn = ttk.Button(left_btns, text='续跑缓存…', command=self.manage_resume_cache,
-                                           style='App.TButton')
-        self.resume_cache_btn.pack(side='left', padx=(8, 0))
+        self.correction_folder_btn = ttk.Button(
+            left_btns, text="打开纠音备份", command=self.open_correction_folder, style="App.TButton",
+        )
 
         right_btns = ttk.Frame(action_bar)
         right_btns.grid(row=0, column=1, sticky="e")
@@ -715,6 +716,9 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
             hide.grid_remove()
             show.grid()
         self._last_engine = self.engine_var.get()
+        engine = 'Qwen' if local else 'Edge'
+        self.pronunciation_store = PronunciationStore(self.pronunciation_store.path, engine)
+        self.audio_update_store = CorrectionUpdateStore(self.audio_update_store.path, engine)
         if refresh_files:
             self.save_voice_settings()
         if refresh_files and self.txt_dir.get().strip():
@@ -1333,18 +1337,39 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         filename = self.files_tree.identify_row(event.y)
         if self.files_tree.identify_region(event.x, event.y) not in ('tree', 'cell') or not filename:
             return
-        self.files_tree.selection_set(filename)
+        self._chapter_single_click = None
+        self._focus_chapter_row(filename)
         directory = self.txt_dir.get().strip()
         out_dir = self.get_audio_output_dir()
+        if not out_dir:
+            return 'break'
         menu = self.chapter_audio_menu
         menu.delete(0, 'end')
-        menu.add_command(label='播放最新纠音版', command=lambda: self.open_chapter_correction(filename, directory, out_dir))
-        menu.add_command(label='在文件夹中显示最新纠音版',
-                         command=lambda: self.open_chapter_correction(filename, directory, out_dir, reveal=True))
-        folder = Path(out_dir) / '纠音备份'
-        if out_dir and folder.is_dir() and not folder.is_symlink():
-            menu.add_separator()
-            menu.add_command(label='打开纠音备份目录', command=lambda: self._open_directory_path(str(folder)))
+        source = Path(directory) / filename
+        if source.is_file():
+            label = '在 Finder 中显示' if platform.system() == 'Darwin' else '在文件夹中显示'
+            menu.add_command(label=label, command=lambda: self.open_chapter_file(source, reveal=True))
+        original = Path(build_output_path(out_dir, [filename], 1))
+        if original.is_file():
+            menu.add_command(label='播放原版', command=lambda: self.open_chapter_file(original))
+        try:
+            correction, pending = self.audio_update_store.correction_audio_status(directory, out_dir, filename)
+        except (OSError, ValueError) as error:
+            correction = None
+            self.set_status(f'无法读取纠音版记录：{error}')
+        if correction is not None:
+            version = '上次生成的纠音版' if pending else '最新纠音版'
+            menu.add_command(label=f'播放{version}',
+                             command=lambda: self.open_chapter_correction(filename, directory, out_dir))
+            label = '在 Finder 中显示纠音版' if platform.system() == 'Darwin' else '在文件夹中显示纠音版'
+            menu.add_command(label=label,
+                             command=lambda: self.open_chapter_correction(filename, directory, out_dir, reveal=True))
+        if filename in self.error_detail and display_task_status(self.task_statuses.get(filename)) == '❌ 生成失败':
+            menu.add_command(label='查看失败原因', command=lambda: self.show_error_detail(filename))
+        if filename in self._home_update_rows and not self.is_generating and not self.is_importing_epub:
+            menu.add_command(label='查看待更新音频', command=lambda: self.review_pending_audio(source=filename))
+        if menu.index('end') is None:
+            return 'break'
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -1357,109 +1382,45 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
             if audio is None:
                 messagebox.showinfo('最新纠音版', '这章暂时没有可核实的纠音版音频。', parent=self.root)
                 return
+        except (OSError, ValueError) as error:
+            messagebox.showwarning('无法打开纠音版', str(error), parent=self.root)
+            return
+        self.open_chapter_file(audio, reveal=reveal)
+
+    def open_chapter_file(self, path, *, reveal=False):
+        try:
+            if not path.is_file():
+                self.set_status('文件已移走或删除。')
+                return
             system = platform.system()
             if system == 'Darwin':
-                command = ['open', '-R', str(audio)] if reveal else ['open', str(audio)]
+                command = ['open', '-R', str(path)] if reveal else ['open', str(path)]
                 subprocess.run(command, check=True)
             elif system == 'Windows':
                 if reveal:
-                    subprocess.Popen(['explorer', '/select,' + str(audio)])
+                    subprocess.Popen(['explorer', '/select,' + str(path)])
                 else:
-                    os.startfile(str(audio))
+                    os.startfile(str(path))
             else:
-                subprocess.run(['xdg-open', str(audio.parent if reveal else audio)], check=True)
+                subprocess.run(['xdg-open', str(path.parent if reveal else path)], check=True)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
-            messagebox.showwarning('无法打开纠音版', str(error), parent=self.root)
+            messagebox.showwarning('无法打开文件', str(error), parent=self.root)
 
-    def manage_resume_cache(self):
-        """Show the current book's cached audio and offer to remove obsolete batches."""
-        if self.is_generating or self.is_importing_epub:
-            return
-        selected_dir = self.txt_dir.get().strip()
-        source_dir = Path(selected_dir)
-        if not selected_dir or not source_dir.is_dir():
-            return
-        cache_root = Path(self.get_audio_output_dir()) / CACHE_NAME
-        title = '本书的续跑缓存'
-        if not os.path.lexists(cache_root):
-            messagebox.showinfo(title, '这本书没有续跑缓存。', parent=self.root)
-            return
+    def correction_audio_folder(self):
+        out_dir = self.get_audio_output_dir()
+        if out_dir:
+            folder = Path(out_dir) / '纠音备份'
+            if not folder.is_symlink() and folder.is_dir():
+                return folder
+        return None
 
-        from pronunciation_store import text_hash
-
-        reading_hashes = {}
-        assets_by_voice = {}
-        voice_names = {reference.output_suffix: name for name, reference in self._qwen_voices.items()}
-        try:
-            rules = resolve_rules(self.pronunciation_store.load(), '', source_dir)
-        except (OSError, ValueError):
-            rules = None
-
-        def is_obsolete(details):
-            filename = details.get('source')
-            reading_hash = details.get('reading_hash')
-            identity = details.get('voice')
-            saved_assets = details.get('assets_hash')
-            if (not isinstance(filename, str) or Path(filename).name != filename
-                    or not filename.lower().endswith('.txt')
-                    or not isinstance(reading_hash, str) or len(reading_hash) != 64
-                    or not isinstance(identity, str) or not isinstance(saved_assets, str)
-                    or len(saved_assets) != 64):
-                return None
-            path = source_dir / filename
-            try:
-                path.lstat()
-            except FileNotFoundError:
-                return True
-            except OSError:
-                return None
-            if identity not in voice_names:
-                return True
-            if identity not in assets_by_voice:
-                try:
-                    assets_by_voice[identity] = asset_hash(self._qwen_cache_assets(voice_names[identity]))
-                except OSError:
-                    assets_by_voice[identity] = None
-            assets = assets_by_voice[identity]
-            if assets is not None and assets != saved_assets:
-                return True
-            if rules is None or path.is_symlink():
-                return None
-            if filename not in reading_hashes:
-                try:
-                    raw = path.read_text(encoding='utf-8', errors='ignore').removeprefix('\ufeff')
-                    reading = prepare_reading_text(raw, '', True, rules, source=filename)
-                    reading_hashes[filename] = text_hash(reading.strip())
-                except (OSError, ValueError):
-                    reading_hashes[filename] = None
-            current = reading_hashes[filename]
-            if current is None or assets is None:
-                return None
-            return current != reading_hash
-
-        def size_text(count):
-            return f'{count / 1024**2:.1f} MB' if count >= 1024**2 else f'{count / 1024:.1f} KB'
-
-        try:
-            with cache_lock(cache_root):
-                disposable, total, unknown = scan_cache(cache_root, is_obsolete)
-                obsolete = sum(size for _, size in disposable.values())
-                message = f'缓存音频占用 {size_text(total)}。'
-                if unknown:
-                    message += f'\n其中 {size_text(unknown)} 缺少可核实的续跑记录，将保留。'
-                if not disposable:
-                    messagebox.showinfo(title, message + '\n当前没有可确认失效的缓存。', parent=self.root)
-                    return
-                message += f'\n\n清理 {len(disposable)} 组失效缓存，可释放 {size_text(obsolete)}。'
-                if not messagebox.askokcancel(title, message, default='cancel', parent=self.root):
-                    return
-                for folder, (files, _) in disposable.items():
-                    for path in files:
-                        path.unlink()
-                    folder.rmdir()
-                self.set_status(f'已清理本书的失效续跑缓存，释放 {size_text(obsolete)}。')
-        except OSError as error:
-            messagebox.showwarning('续跑缓存', str(error), parent=self.root)
+    def open_correction_folder(self):
+        folder = self.correction_audio_folder()
+        if folder is not None:
+            self._open_directory_path(str(folder))
+        else:
+            self.set_status('这本书暂时没有纠音备份目录。')
+            self.update_action_buttons_state()
 
     def open_output_dir(self):
         """打开输出音频目录"""
@@ -1597,7 +1558,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
             should_exit = messagebox.askyesno(
                 "停止任务并退出？",
                 "转换仍在进行，确定要停止任务并退出吗？\n\n"
-                "已经成功生成的 MP3 会保留，当前未完成的片段将被清理。",
+                "已经生成的 MP3 会保留。下次可以继续转换剩余章节。",
                 icon="warning",
             )
             if not should_exit:

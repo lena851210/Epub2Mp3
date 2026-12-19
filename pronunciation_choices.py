@@ -47,7 +47,12 @@ def validate_finding(directory, item):
     return raw
 
 
-def original_choice_rule(directory, item, rules, term=None, offset=None, voice='preview'):
+def crosses_selection(start, end, left, right):
+    """两段文字共用部分字，且各自都有选区外的字，例如“站着”和“着装”。"""
+    return left < start < right < end or start < left < end < right
+
+
+def original_choice_rule(directory, item, rules, term=None, offset=None, voice='preview', *, reselect=False):
     raw = validate_finding(directory, item)
     term = item['term'] if term is None else term
     offset = item['offset'] if offset is None else offset
@@ -56,6 +61,9 @@ def original_choice_rule(directory, item, rules, term=None, offset=None, voice='
     applicable = resolve_rules(rules, '', directory)
     hits = [(a, b, rule) for a, b, rule in rule_matches(raw, applicable, item['source'], text_hash(raw), coordinates='raw')
             if rule['enabled'] and not rule.get('use_original') and a < offset+len(term) and b > offset]
+    if reselect:
+        # 编辑器会单独检查交叉记录并确认替换，不把旧词组的替换文字拼入新词。
+        hits = [(a, b, rule) for a, b, rule in hits if not crosses_selection(offset, offset+len(term), a, b)]
     if any(a < offset or b > offset+len(term) for a, b, _ in hits):
         raise ValueError('此处使用了完整词组纠音，请选中完整词组后再保留原文。')
     pieces, cursor = [], offset
@@ -95,6 +103,9 @@ def undo_original_batch(rules, changes, identities):
             continue
         saved = change['after']
         current = next((rule for rule in updated if rule['id'] == saved['id']), None)
+        # 保存时追加的引擎标识不属于用户对该条目的后续修改。
+        if current and 'engine' in current and 'engine' not in saved:
+            saved = dict(saved, engine=current['engine'])
         if current != saved:
             continue  # 不覆盖批量确认之后单独编辑、停用或删除的词条。
         updated = [rule for rule in updated if rule['id'] != saved['id']]

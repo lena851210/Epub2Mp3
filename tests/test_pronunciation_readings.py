@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from pronunciation_readings import display_pinyin
+from pronunciation_readings import contextual_pinyin, display_pinyin, original_reference_pinyin
 from pronunciation_scan_dialog import scan_book_groups
 from pronunciation_store import PronunciationStore
 
@@ -14,6 +14,19 @@ class PronunciationReadingTests(unittest.TestCase):
         self.assertEqual(display_pinyin(''), '')
         self.assertIn('/', display_pinyin('重重'))
         self.assertTrue(display_pinyin('重重地踹').startswith('zhòng zhòng'))
+
+    def test_heavy_action_reference_uses_fourth_tone_in_short_and_saved_phrases(self):
+        self.assertEqual(contextual_pinyin('重重', '肘关节重重磕在地上。'), 'zhòng zhòng')
+        self.assertEqual(original_reference_pinyin('重重撞', '他重重撞在桌沿上。'), 'zhòng zhòng zhuàng')
+        self.assertEqual(display_pinyin('重重地撞'), 'zhòng zhòng de zhuàng')
+        self.assertEqual(contextual_pinyin('重重', '他闯过了重重难关。'), 'chóng chóng')
+
+    def test_single_character_reference_lists_dictionary_readings_including_neutral_tone(self):
+        text = '逼着手，垂着头。'
+        for offset in (1, 5):
+            self.assertEqual(set(contextual_pinyin('着', text, offset).split(' / ')),
+                             {'zhe', 'zhāo', 'zháo', 'zhuó'})
+        self.assertEqual(display_pinyin('着手'), 'zhuó shǒu')
 
     def test_new_rule_can_save_without_example_or_audition(self):
         with tempfile.TemporaryDirectory() as directory:

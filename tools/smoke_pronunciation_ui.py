@@ -101,12 +101,12 @@ def main():
             editor.manual_panel.search_btn.invoke()
             wait(root, lambda: editor.current_items and editor.current_items[0]['term'] == '行为', '无法主动定位行为')
             assert editor.fields['term'].get() == '行为'
-            assert editor.pinyin_text['term'].get() == 'xíng wéi'
+            assert editor.target_caption.get() == '行为'
             assert editor.current_group is None
             editor.manual_panel.query.set('一行')
             editor.manual_panel.search_btn.invoke()
             wait(root, lambda: editor.current_items and editor.current_items[0]['term'] == '一行', '字面查找未完成')
-            assert editor.pinyin_text['term'].get() == '跨词片段'
+            assert editor.target_caption.get() == '一行'
             assert '第 1 处，共 2 处' in editor.occurrence_counter.get()
             editor.manual_panel.query.set('不降')
             editor.manual_panel.search_btn.invoke()
