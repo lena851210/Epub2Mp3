@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from audio_processor import build_output_path
-from chapter_rebuild import build_rebuild_plan, publish_rebuilt_chapter, read_planned_chapter
+from chapter_rebuild import RebuildChaptersDialog, build_rebuild_plan, publish_rebuilt_chapter, read_planned_chapter
 from correction_updates import changed_positions
 from generation_manager import GenerationMixin
 from models import TTSResult
@@ -164,20 +164,51 @@ class ChapterRebuildTests(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), b'changed-outside-app')
                 self.assertFalse(plan.backup_dir.exists())
 
-    def test_backup_or_replace_failure_preserves_old_file(self):
-        for failure in ('copy', 'replace'):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as folder:
-                plan = replace(self.sample(folder), replace_original=True)
-                entry = plan.entries[0]
-                staged = plan.out_dir / 'stage.mp3'
-                staged.write_bytes(b'new-audio')
-                method = 'chapter_rebuild.shutil.copyfileobj' if failure == 'copy' else 'chapter_rebuild.os.replace'
-                with patch(method, side_effect=OSError('disk error')), self.assertRaises(OSError):
-                    publish_rebuilt_chapter(plan, entry, staged)
-                self.assertEqual(entry.output.read_bytes(), b'old-audio')
-                if failure == 'replace':
-                    self.assertEqual((plan.backup_dir / entry.output.name).read_bytes(), b'old-audio')
-                self.assertFalse(list(plan.backup_dir.glob('*.txt')))
+    def test_overwrite_failure_preserves_old_file_and_success_creates_no_backup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            plan = replace(self.sample(folder), replace_original=True)
+            entry = plan.entries[0]
+            staged = plan.out_dir / 'stage.mp3'
+            staged.write_bytes(b'new-audio')
+            with patch('chapter_rebuild.os.replace', side_effect=OSError('disk error')), self.assertRaises(OSError):
+                publish_rebuilt_chapter(plan, entry, staged)
+            self.assertEqual(entry.output.read_bytes(), b'old-audio')
+            self.assertFalse(plan.backup_dir.exists())
+            self.assertIsNone(publish_rebuilt_chapter(plan, entry, staged))
+            self.assertEqual(entry.output.read_bytes(), b'new-audio')
+            self.assertFalse(plan.backup_dir.exists())
+
+    def test_update_dialog_resolves_existing_audio_and_keeps_pending_when_skipped(self):
+        with tempfile.TemporaryDirectory() as folder:
+            original = self.sample(folder)
+            old_name = original.entries[0].filename
+            new_name = '009 下一章.txt'
+            (original.directory / new_name).write_text('下一章正文。', encoding='utf-8')
+            plan = build_rebuild_plan(original.directory, original.out_dir,
+                                      [dict(source=old_name, pending_update=True), dict(source=new_name)],
+                                      original.rules, original.settings, from_changes=True)
+            for choice in (None, False, True):
+                with self.subTest(choice=choice), patch('chapter_rebuild.ask_existing_audio', return_value=choice) as ask:
+                    dialog = object.__new__(RebuildChaptersDialog)
+                    dialog.plan, dialog.selected = plan, {old_name, new_name}
+                    dialog.grab_set, dialog.message = Mock(), Mock()
+                    dialog.result = None
+                    self.assertEqual(dialog.validate(), choice is not None)
+                    ask.assert_called_once_with(dialog, 1, 1)
+                    dialog.grab_set.assert_called_once_with()
+                    if choice is None:
+                        self.assertIsNone(dialog.result)
+                    else:
+                        expected = [old_name, new_name] if choice else [new_name]
+                        self.assertEqual([entry.filename for entry in dialog.result.entries], expected)
+                        self.assertEqual(dialog.result.replace_original, choice)
+                    self.assertEqual(dialog.selected, {old_name, new_name})
+            with patch('chapter_rebuild.ask_existing_audio', return_value=False):
+                dialog.result = None
+                dialog.selected = {old_name}
+                self.assertFalse(dialog.validate())
+                self.assertIsNone(dialog.result)
+                self.assertIn('已选章节都有音频', dialog.message.set.call_args.args[0])
 
     def test_stop_before_commit_keeps_old_file(self):
         with tempfile.TemporaryDirectory() as folder:

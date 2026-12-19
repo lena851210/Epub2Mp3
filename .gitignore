@@ -41,8 +41,18 @@ temp/
 !项目结构说明.txt
 
 # ===== User-specific config =====
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+*.safetensors
+*.pt
+*.ckpt
 config.json
-tts_runtime.log
 archive/local-config-snapshot.json
 
 # Personal pronunciation dictionary (may include private book excerpts)

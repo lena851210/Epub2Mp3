@@ -33,6 +33,18 @@ class CorrectionUpdateTests(unittest.TestCase):
     def prepared(self, book, name, rules):
         return prepare_reading_text((book/name).read_text(), '', True, resolve_rules(rules, '', book), source=name)
 
+    def test_pending_isolated_by_engine_for_same_output(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book, audio, edge = self.fixture(folder)
+            qwen = CorrectionUpdateStore(edge.path, 'Qwen')
+            edge.record_change(book, audio, [], [rule()])
+            self.assertEqual(qwen.pending(book, audio), {})
+            qwen_rules = [rule('不降', '不将')]
+            qwen.record_change(book, audio, [], qwen_rules)
+            qwen.generated(book, audio, '001.txt', self.prepared(book, '001.txt', qwen_rules))
+            self.assertEqual(qwen.pending(book, audio), {})
+            self.assertEqual(set(edge.pending(book, audio)), {'001.txt', '002.txt'})
+
     def test_confirming_original_does_not_require_audio_update(self):
         with tempfile.TemporaryDirectory() as folder:
             book, audio, store = self.fixture(folder)

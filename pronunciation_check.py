@@ -5,10 +5,12 @@ from hashlib import sha256
 from collections import Counter
 from pronunciation_boundaries import crosses_known_word
 
+HEAVY_ACTION_SUFFIX = r"地?(?:[踹打摔砸落赏撞磕捶谢]|关上|拍下)"
+
 # 拼音表示词典本调；连读变调交给语音引擎。候选文字仅用于 A/B 实验。
 RULES = (
     (r"重重(?=的?(?:难关|困难|阻碍|包围|考验|挑战|障碍|险阻))|(?<=困难|障碍|险阻|考验)重重", "chóng chóng", "多层或多道", ""),
-    (r"重重(?=地?(?:[踹打摔砸落赏]|关上|拍下))", "zhòng zhòng", "动作力度", "众众"),
+    (rf"重重(?={HEAVY_ACTION_SUFFIX})", "zhòng zhòng", "动作力度", "众众"),
     (r"一行(?=人名|名单|文字|字|诗|代码|数字|[一二三四五六七八九十两几数]+个?字)", "yī háng", "文字的行列", ""),
     (r"一行(?=人(?!名)|[一二三四五六七八九十两几数来]+个?人)", "yī xíng", "同行的一伙人；不是一排文字", ""),
     (r"干一行爱一行", "gàn yī háng ài yī háng", "职业；一的实际发声有变调", ""),

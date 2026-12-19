@@ -1,9 +1,11 @@
 """Inspect and clean only this app's chapter resume files."""
 import hashlib
 import json
+import logging
 import os
 import re
 from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 
 try:
@@ -53,39 +55,63 @@ def asset_hash(assets):
     return hashlib.sha256(json.dumps(assets, ensure_ascii=False).encode('utf-8')).hexdigest()
 
 
-def scan_cache(cache_root, is_obsolete):
-    """Return disposable groups, total bytes and unclassified legacy bytes."""
-    disposable, total, unknown = {}, 0, 0
+def prune_cache(cache_root, source_dir, prepare_reading, voice_assets, should_stop):
+    """Remove confirmed obsolete groups while the conversion holds the book cache lock."""
     if cache_root.is_symlink():
         raise OSError('续跑缓存目录是链接。')
-    if not cache_root.is_dir():
-        return disposable, total, unknown
+    # The older manifest identifies a chapter by filename. Both source names can share an output directory.
+    book_name = source_dir.name.removesuffix('_txt')
+    alternate_name = book_name if source_dir.name.endswith('_txt') else book_name + '_txt'
+    if (source_dir.is_symlink() or cache_root.parent.is_symlink() or not source_dir.is_dir()
+            or (source_dir.parent / alternate_name).is_dir()):
+        return
+
+    @cache
+    def reading_hashes(filename):
+        path = source_dir / filename
+        if path.is_symlink() or not path.is_file():
+            return None
+        data = path.read_bytes()
+        plain = data.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+        # Older normal exports hashed stripped text, and correction rebuilds hashed the unstripped text.
+        normal = prepare_reading(plain, source=filename).strip()
+        rebuilt = prepare_reading(data.decode('utf-8-sig'), source=filename)
+        return {hashlib.sha256(text.encode('utf-8')).hexdigest() for text in (normal, rebuilt)}
+
+    @cache
+    def current_assets(voice):
+        return asset_hash(voice_assets(voice))
+
     for group in cache_root.iterdir():
-        if not _KEY.fullmatch(group.name) or group.is_symlink() or not group.is_dir():
-            continue
-        files = tuple(group.iterdir())
-        segments = [path for path in files if _SEGMENT.fullmatch(path.name)
-                    and not path.is_symlink() and path.is_file()]
-        size = sum(path.stat().st_size for path in segments)
-        total += size
-        manifest = group / MANIFEST_NAME
-        if any(path not in segments and path != manifest for path in files) or manifest.is_symlink():
-            unknown += size
-            continue
-        if manifest.exists() and not manifest.is_file():
-            unknown += size
-            continue
-        if not segments or all(path.suffix == '.mp3' for path in segments):
-            disposable[group] = (files, size)
-            continue
+        if should_stop():
+            break
         try:
-            details = json.loads(manifest.read_text(encoding='utf-8'))
-        except (OSError, UnicodeError, ValueError):
-            unknown += size
-            continue
-        obsolete = is_obsolete(details) if isinstance(details, dict) and details.get('version') == 1 else None
-        if obsolete is None:
-            unknown += size
-        elif obsolete:
-            disposable[group] = (files, size)
-    return disposable, total, unknown
+            if not _KEY.fullmatch(group.name) or group.is_symlink() or not group.is_dir():
+                continue
+            files = tuple(group.iterdir())
+            if any(path.is_symlink() or not path.is_file()
+                   or (path.name != MANIFEST_NAME and not _SEGMENT.fullmatch(path.name)) for path in files):
+                continue
+            if any(path.suffix == '.wav' for path in files):
+                if not _obsolete_wav_group(group, reading_hashes, current_assets):
+                    continue
+            for path in files:
+                path.unlink()
+            group.rmdir()
+        except (OSError, ValueError) as error:
+            logging.getLogger(__name__).debug('Skipping cache group %s: %s', group, error)
+
+
+def _obsolete_wav_group(group, reading_hashes, current_assets):
+    details = json.loads((group / MANIFEST_NAME).read_text(encoding='utf-8'))
+    if not isinstance(details, dict) or details.get('version') != 1:
+        return False
+    filename, digest = details.get('source'), details.get('reading_hash')
+    voice, assets = details.get('voice'), details.get('assets_hash')
+    if (not isinstance(filename, str) or Path(filename).name != filename or not filename.lower().endswith('.txt')
+            or not isinstance(voice, str) or not isinstance(assets, str) or not _KEY.fullmatch(assets)
+            or not isinstance(digest, str) or not _KEY.fullmatch(digest)):
+        return False
+    hashes = reading_hashes(filename)
+    current = current_assets(voice)
+    return hashes is not None and current is not None and (current != assets or digest not in hashes)

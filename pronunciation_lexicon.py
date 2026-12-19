@@ -5,13 +5,36 @@ import re
 from pypinyin import phrases_dict, pinyin_dict
 from pypinyin.contrib.tone_convert import to_normal
 from pronunciation_boundaries import crosses_known_word
-from pronunciation_memory import CONTEXT_WORDS
+from pronunciation_memory import CONTEXT_WORDS, usage_key
 
 _END = ''
 # 常用虚词及连读变调不适合按单字本调差异召回。
 _GRAMMATICAL = set('一不的地得了么吗吧啊呢子个为')
 # 同一短词有多种常见语境，交给现有语境规则或用户选句处理。
 _MEANINGFUL_TONES = set('好恶强重数中干差薄供')
+_LOOK_VERBS = frozenset('盯望看瞧瞅瞥')
+_EYE_ACTIONS = frozenset('眯睁闭眨')
+
+
+def _particle_phrase(text, start, end):
+    """上下文明确时，把词典误收的“着”归回前面的动作。"""
+    if start and text[start-1:end+1] == '站着装死':
+        return start-1, end-1, 'zhàn zhe'
+    if start and text[start-1:end] == '揣着手':
+        return start-1, end, 'chuāi zhe shǒu'
+
+
+def _crosses_zhe_boundary(text, start, end):
+    """仅过滤词典候选里的明显跨词匹配，避免把助词“着”当成另一个词。"""
+    word = text[start:end]
+    if _particle_phrase(text, start, end):
+        return True
+    if word == '着手' and start > 0 and text[start-1] == '逼':
+        return end == len(text) or text[end] in '，。；！？、,.!?;\n'
+    if word == '着眼' and start > 0:
+        previous = text[start-1]
+        return previous in _EYE_ACTIONS or (previous in _LOOK_VERBS and text.startswith('前', end))
+    return word == '执着' and text.startswith(('壶', '酒壶', '茶壶'), end)
 
 
 @lru_cache(maxsize=1)
@@ -55,24 +78,43 @@ def lexicon_findings(text, source='', occupied=(), cancel=None):
             start += 1
             continue
         end, reading = longest
-        if crosses_known_word(text, start, end):
+        adjusted = _particle_phrase(text, start, end)
+        if adjusted:
+            start, end, reading = adjusted
+        if crosses_known_word(text, start, end) or (reading and _crosses_zhe_boundary(text, start, end)):
             start += 1
             continue
         if reading and not any(index in blocked for index in range(start, end)):
             finding = _finding(text, source, start, end, reading, '本地词典的词组读音；需结合原句试听核对', '')
             finding['category'] = '词典参考'
-            finding['reference'] = 'pypinyin 0.55.0 本地词组数据'
+            finding['reference'] = '原句中的动作搭配' if adjusted else 'pypinyin 0.55.0 本地词组数据'
             findings.append(finding)
         start = end
     return _attach_source(text, source, findings)
 
 
-def review_findings(text, source='', cancel=None):
-    from pronunciation_check import scan_text
+def review_findings(text, source='', cancel=None, corrected_phrases=()):
+    from pronunciation_check import scan_text, literal_findings
     known = scan_text(text, source, include_characters=False)
     occupied = {index for item in known for index in range(item['offset'], item['offset']+len(item['term']))}
     extra = lexicon_findings(text, source, occupied, cancel)
-    return sorted(known + extra, key=lambda item: item['offset'])
+    findings = known + extra
+    if corrected_phrases:
+        existing = {(item['offset'], item['term']) for item in findings}
+        for term in corrected_phrases:
+            if cancel is not None and cancel.is_set():
+                return []
+            if term not in text:
+                continue
+            for item in literal_findings(text, term, source):
+                start = item['offset']
+                end = start + len(term)
+                if ((start, term) in existing or crosses_known_word(text, start, end)
+                        or _crosses_zhe_boundary(text, start, end)):
+                    continue
+                item.update(category='历史纠音', reason='曾在当前引擎纠正过这个搭配')
+                findings.append(item)
+    return sorted(findings, key=lambda item: item['offset'])
 
 
 def representative_items(items, count=3):
@@ -95,19 +137,34 @@ def representative_items(items, count=3):
     return chosen + [item for item in items if item['review_id'] not in ids]
 
 
-def audition_groups(groups, states, limit=30, memories=(), voice='', contextual_only=False):
-    """按词和参考读法归类，每组最多三句；未抽查完的组优先。"""
+def audition_groups(groups, states, limit=30, memories=(), voice='', contextual_only=False, history=None):
+    """按词和参考读法归类；默认语境抽查每组一条，其余位置仍可查看。"""
     from pronunciation_review import finding_is_clear
     from hashlib import sha256
     from pronunciation_memory import remembered_original
+    history = history or {}
     buckets = {}
+    covered = {}
+    if contextual_only and history:
+        # 曾经纠正过完整搭配时，不再为其中的短词重复抽样。
+        for group in groups:
+            for item in group:
+                if history.get((item['term'], usage_key(item)), (0, 0))[1]:
+                    length = len(item['term'])
+                    for i in range(length):
+                        pos = item['source'], item['offset'] + i
+                        covered[pos] = max(covered.get(pos, (0, 0)), (length - i, length))
     for group in groups:
         for item in group:
             term, reading = item['term'], item['suggested_reading']
             if contextual_only:
-                if term not in CONTEXT_WORDS or item['category'] == '词典参考':
+                usage = usage_key(item)
+                risk = history.get((term, usage), (0, 0))[1]
+                if not risk and (term not in CONTEXT_WORDS or item['category'] in ('词典参考', '历史纠音')):
                     continue
-                usage = item['reason'].split('；', 1)[0] if reading else '需看原句'
+                remaining, length = covered.get((item['source'], item['offset']), (0, 0))
+                if length > len(term) and remaining >= len(term):
+                    continue
                 key = (term, reading, usage)
             else:
                 if finding_is_clear(item):
@@ -116,8 +173,13 @@ def audition_groups(groups, states, limit=30, memories=(), voice='', contextual_
             buckets.setdefault(key, []).append(item)
     rows = []
     for key, items in buckets.items():
-        ordered = representative_items(items)
-        count = min(3, len({item['context'] for item in items}))
+        sample_limit = 1 if contextual_only else 3
+        if contextual_only:
+            originals, corrections = history.get((key[0], key[2]), (0, 0))
+            if corrections:
+                items.sort(key=lambda item: states.get(item['review_id'], '未核对') != '未核对')
+        ordered = representative_items(items, count=sample_limit)
+        count = min(sample_limit, len({item['context'] for item in items}))
         samples = []
         for item in ordered[:count]:
             target = item['context_offset']
@@ -130,7 +192,8 @@ def audition_groups(groups, states, limit=30, memories=(), voice='', contextual_
         remembered = bool(memories and samples) and all(remembered_original(item, memories, voice) for item in samples)
         word, reading = key[:2]
         if contextual_only:
-            priority = (not bool(reading), word, reading, key[2])
+            remembered = bool(reading and key[2] and originals >= 2 and not corrections)
+            priority = (-corrections, bool(reading), -len(items), word, reading, key[2])
         else:
             # 较长搭配与多个非默认字音优先；不预测 TTS 的实际读法。
             differences = sum(to_normal(sound) != to_normal(pinyin_dict.pinyin_dict.get(ord(char), '').split(',')[0])

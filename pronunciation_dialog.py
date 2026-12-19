@@ -13,19 +13,17 @@ from tkinter import ttk, messagebox
 
 from models import VOICE_MAPPING, TTSRequestStopped
 from audio_processor import build_output_path
-from pronunciation_store import book_key, count_rule_matches, resolve_rules, rule_key, is_single_hanzi, rule_matches, text_hash
+from pronunciation_store import book_key, book_rules, count_rule_matches, resolve_rules, rule_key, is_single_hanzi, rule_matches, text_hash
 from pronunciation_check import scan_text
-from pronunciation_readings import display_pinyin, contextual_pinyin, original_reference_pinyin
+from pronunciation_readings import display_pinyin
 from pronunciation_review_store import ReviewStore
 from pronunciation_locations import find_rule_locations
-from pronunciation_context import make_occurrence, sentence_preview
-from pronunciation_boundaries import crosses_known_word
-from pronunciation_choices import location_states, matches_at, original_choice_rule, validate_finding
-from pronunciation_memory import shared_phrase_error
+from pronunciation_context import make_occurrence, qwen_production_preview, sentence_preview, validate_reading_target
+from pronunciation_choices import crosses_selection, location_states, matches_at, original_choice_rule, validate_finding
+from pronunciation_memory import shared_phrase_error, review_history, review_settings
 from pronunciation_excerpt import excerpt_finding, excerpt_span, source_span
-from correction_updates import CorrectionUpdateStore
 from pronunciation_workflow import origin_for, origin_label, iter_location_details, location_details, chapter_review, audio_targets, covering_record
-from ui_dialogs import ask_unsaved_changes, ask_discard_correction, ask_delete_rule
+from ui_dialogs import ask_unsaved_changes, ask_discard_correction, ask_delete_rule, ask_replace_reading
 
 
 def preview_input_error(term, replacement, sample, candidate):
@@ -64,8 +62,7 @@ def has_chapter_audio(directory):
 
 def correction_library_rules(rules, directory):
     """统一展示本书与通用记录，包括明确保留原音的决定。"""
-    current_book = book_key(directory)
-    return [rule for rule in rules if not rule['book'] or rule['book'] == current_book]
+    return book_rules(rules, directory)
 
 
 def correction_scope_label(rule):
@@ -82,7 +79,7 @@ class PronunciationDialog:
         self.directory = app.txt_dir.get().strip()
         self.output_directory = app.get_audio_output_dir() if hasattr(app, 'get_audio_output_dir') else ''
         self.has_existing_audio = has_chapter_audio(self.output_directory)
-        self.update_store = CorrectionUpdateStore(store.path.with_name('pronunciation_audio_updates.json')) if self.output_directory else None
+        self.update_store = app.audio_update_store if self.output_directory else None
         self.pending_chapters, self.updates_error, self._update_jobs = {}, '', 0
         self._update_stamp = None
         if self.update_store:
@@ -247,7 +244,7 @@ class PronunciationDialog:
         self.setup_frame = setup = ttk.Frame(right, padding=section_padding)
         setup.grid(row=2, column=0, sticky='ew', pady=(10, 0))
         setup.columnconfigure(1, weight=1)
-        self.pinyin_text = {key: tk.StringVar() for key in ('term', 'replacement')}
+        self.replacement_pinyin = tk.StringVar()
         for row, (key, title) in enumerate([('term', '原文'), ('replacement', '替换为')], start=1):
             row_spacing = (0, 6) if key == 'term' else 0
             ttk.Label(setup, text=title).grid(row=row, column=0, sticky='w', padx=(0, 12), pady=row_spacing)
@@ -262,10 +259,11 @@ class PronunciationDialog:
                 self.reading_picker.grid_remove()
                 self.replacement_entry = ttk.Entry(field, textvariable=self.fields[key], width=12)
                 self.replacement_entry.grid(row=0, column=1, sticky='ew')
+                ttk.Label(setup, textvariable=self.replacement_pinyin, width=15, wraplength=120).grid(
+                    row=row, column=2, sticky='w', padx=(10, 0))
             else:
-                ttk.Entry(setup, textvariable=self.fields[key], width=16).grid(row=row, column=1, sticky='ew', pady=row_spacing)
-            ttk.Label(setup, textvariable=self.pinyin_text[key], width=15, wraplength=120).grid(
-                row=row, column=2, sticky='w', padx=(10, 0), pady=row_spacing)
+                ttk.Entry(setup, textvariable=self.fields[key], width=16).grid(
+                    row=row, column=1, columnspan=2, sticky='ew', pady=row_spacing)
         self.scope_frame = ttk.Frame(right, padding=section_padding)
         self.scope_frame.grid(row=3, column=0, sticky='ew', pady=(12, 0))
         self.applied_scope_label = ttk.Label(self.scope_frame, foreground='#555555')
@@ -274,8 +272,12 @@ class PronunciationDialog:
         self.scope_title = ttk.Label(self.scope_frame, text='修改范围')
         self.scope_title.grid(row=1, column=0, sticky='nw', padx=(0, 12))
         self.scope_radios = []
+        # 单选按钮会先改变量再执行命令。先接住点击，等原句选区确定后再更新编辑范围。
+        self.scope_choice = tk.StringVar(value=self.scope.get())
+        self.scope.trace_add('write', lambda *_: self.scope_choice.set(self.scope.get()))
         for value, label in [(self.here_label, '仅此处'), (self.book_label, '本书相同词组'), ('所有书籍', '所有书籍')]:
-            button = ttk.Radiobutton(self.scope_frame, text=label, variable=self.scope, value=value, command=self.scope_selected)
+            button = ttk.Radiobutton(self.scope_frame, text=label, variable=self.scope_choice, value=value,
+                                     command=lambda selected=value: self.scope_selected(selected))
             button.grid(row=1, column=len(self.scope_radios)+1, sticky='w', padx=(0, 8))
             self.scope_radios.append(button)
         self.scope_combo = ttk.Combobox(setup, textvariable=self.scope, values=[self.here_label, self.book_label, '所有书籍'], state='readonly', width=28)
@@ -314,6 +316,9 @@ class PronunciationDialog:
         self.original_btn = ttk.Button(preview_actions, text='试听原文', width=10, command=lambda: self.preview(False))
         self.original_btn.pack(side='left')
         self.candidate_btn = ttk.Button(preview_actions, text='试听纠音', width=10, command=lambda: self.preview(True))
+        self.production_preview = tk.BooleanVar(value=False)
+        self.production_preview_btn = ttk.Checkbutton(
+            preview_actions, text='按成品试听', variable=self.production_preview, command=self.preview_mode_changed)
         self.state = tk.StringVar()
         self.sentence_effect_text = tk.StringVar(value='整句纠音会同时应用本句所有启用词条。')
         self.listen_controls = listen_controls = ttk.Frame(right, padding=section_padding)
@@ -339,9 +344,9 @@ class PronunciationDialog:
         self.save_hint_label = ttk.Label(right_container, textvariable=self.save_hint, foreground='#8a3c10', wraplength=500)
         self.save_hint_label.grid(row=3, column=0, columnspan=2, sticky='w', pady=(4, 0))
         self.save_hint_label.grid_remove()
-        self.match_text = tk.StringVar(value='输入原词后自动统计当前书匹配数量。')
-        self.scope_impact_label = ttk.Label(setup, textvariable=self.match_text, foreground='#555555', wraplength=420)
-        self.scope_impact_label.grid(row=4, column=0, columnspan=3, sticky='w', pady=(7, 0))
+        self.match_text = tk.StringVar()
+        self.scope_impact_label = ttk.Label(self.scope_frame, textvariable=self.match_text, foreground='#555555', wraplength=420)
+        self.scope_impact_label.grid(row=4, column=0, columnspan=4, sticky='w', pady=(4, 0))
         self.rebuild_btn = ttk.Button(footer, text='查看并重做章节…', command=self.open_chapter_rebuild, state='disabled')
         self.audio_update_bar = ttk.Frame(self.bottom_bar)
         self.audio_update_bar.grid(row=0, column=1, sticky='e', padx=(12, 0))
@@ -432,7 +437,7 @@ class PronunciationDialog:
         if self._loading or self._autosaving or (not force and not self.dirty()):
             return True
         if self.busy:
-            self._autosave_job = self.window.after(250, self.flush_autosave)
+            self._autosave_job = self.window.after(250, self.flush_autosave, force)
             return False
         error = self.input_error()
         if error:
@@ -440,10 +445,7 @@ class PronunciationDialog:
             return False
         self._autosaving = True
         try:
-            saved = self.confirm_choice()
-            if saved:
-                self.status.set('已自动保存')
-            return saved
+            return self.confirm_choice()
         finally:
             self._autosaving = False
             self.cancel_autosave()
@@ -501,16 +503,13 @@ class PronunciationDialog:
         if self._loading:
             return False
         self.cancel_autosave()
+        if self.current_items and self.sample_text.tag_ranges('sel'):
+            if not self.use_selected_phrase(mode=mode):
+                return False
         self._loading = True
         self.version.set(mode)
         self._loading = False
         if mode == 'corrected':
-            try:
-                selection = self.sample_text.get('sel.first', 'sel.last').strip()
-            except tk.TclError:
-                selection = ''
-            if selection:
-                self.use_selected_phrase()
             self.update_state()
             if self._reading_choices and not self.fields['replacement'].get().strip():
                 self.reading_picker.focus_set()
@@ -522,9 +521,19 @@ class PronunciationDialog:
         self.update_state()
         return self.flush_autosave(force=True)
 
-    def scope_selected(self):
+    def scope_selected(self, selected=None):
+        self.cancel_autosave()
+        selected = selected or self.scope.get()
+        if self.current_items and self.sample_text.tag_ranges('sel'):
+            if not self.use_selected_phrase(mode=self.version.get(), scope=selected):
+                self.scope_choice.set(self.scope.get())
+                self.schedule_autosave()
+                return False
+        else:
+            self.scope.set(selected)
+        self.schedule_matches()
         self.update_state()
-        self.flush_autosave(force=True)
+        return self.flush_autosave(force=True)
 
     def tab_changed(self, _event=None):
         target = self.notebook.select()
@@ -548,6 +557,8 @@ class PronunciationDialog:
                 if panel is self.check_panel:
                     panel.chosen = None
                 panel.select()
+        if target == str(self.check_tab):
+            self.check_panel.sync_navigation()
         self.sync_visible_selection()
 
     def capture_editor(self):
@@ -587,7 +598,12 @@ class PronunciationDialog:
         if self._loading or self._autosaving:
             return
         panel = self.manual_panel if self.notebook.select() == str(self.manual_tab) else self.check_panel
-        if self._source_panel is not panel or not self.current_items:
+        if self._source_panel is not panel:
+            return
+        if not self.current_items:
+            # 词库位置尚未返回就开始查找时，空结果也要清除旧编辑区。
+            if panel is self.manual_panel and not panel.results and self._library_rule_id and not self.dirty():
+                self.reset_form()
             return
         current = self.current_items[self.occurrence_position]
         visible = panel.has_location(current) if hasattr(panel, 'has_location') else any(
@@ -618,11 +634,13 @@ class PronunciationDialog:
 
     def show_help(self):
         messagebox.showinfo('如何纠音',
-            '生成前可看“建议试听”；已听到错误时，用“查找原文”定位。查找结果可按需修改。\n\n'
-            '“建议试听”按上下文区分多音词的用法，例如“一行人”和“一行字”。每种用法抽听最多 3 句。\n\n'
-            '点击“保留原音”立即记住。使用纠音时，可选已有读法或手填同音汉字（屏住 → 丙住），停笔后自动保存。范围默认仅此处。\n\n'
-            '“纠音记录”保存两种读法及范围，重开后继续沿用。蓝色音频按钮表示当前章已列出的核对项全部确认或遵循记录，普通按钮仍可生成。\n'
+            '生成前可看“建议试听”。点“位置”表头可选择要检查的章节，选“全部候选”可查看范围内的所有候选。\n\n'
+            '输入字词可查找原文；选好章节后留空点“查找”，可直接查看该章的读音候选。\n\n'
+            '“建议试听”按上下文区分多音词的用法，例如“一行人”和“一行字”。每种用法先展示一句。\n\n'
+            '点击“保留原音”立即记住。使用纠音时，可选已有读法或手填同音汉字（屏住 → 丙住），停笔后自动保存。范围默认仅此处。仅此处和本书的记录不会推荐给其他书籍。\n\n'
+            '新记录只在当前引擎生效。旧记录保持原有读法，修改后按引擎分别保存。蓝色音频按钮表示当前章已列出的核对项全部确认或遵循记录，普通按钮仍可生成。\n'
             '原文和纠音试听使用主界面的语音设置。试听稿可以删去前后文，并恢复原句；原始 TXT 不变。\n\n'
+            '选择 Qwen 并定位正文后，勾选“按成品试听”可播放目标词所在的整章合成片段。替换文字旁的拼音仅供参考。\n\n'
             '建议无需逐项清零，也不代表已经发现误读。Edge 需要联网；选择 Qwen 时在本机离线生成。', parent=self.window)
 
     def signature(self):
@@ -654,10 +672,13 @@ class PronunciationDialog:
             return False
         if not self.dirty():
             return True
-        if hasattr(self, '_autosave_job') and self.flush_autosave():
-            return True
+        if hasattr(self, '_autosave_job'):
+            if self.flush_autosave():
+                return True
+            if not self.dirty():
+                return False  # 已取消冲突修改，留在当前位置。
         original = hasattr(self, 'version') and self.version.get() == 'original'
-        error = self.input_error() if hasattr(self, '_autosave_job') else (
+        error = (self.input_error() or self.status.get()) if hasattr(self, '_autosave_job') else (
             ('' if self.current_items else '请先选择一处原文。') if original else correction_input_error(self.fields['term'].get().strip(), self.fields['replacement'].get().strip()))
         answer = ask_unsaved_changes(self.window, can_save=not error, reason=error)
         return (self.confirm_choice() if hasattr(self, 'version') else self.save()) if answer is True else answer is False
@@ -672,18 +693,23 @@ class PronunciationDialog:
             self.reading_picker.grid_remove()
             return
         term = self.fields['term'].get().strip()
-        choices = tuple(dict.fromkeys(rule['replacement'] for rule in self.rules
+        choices = tuple(dict.fromkeys(rule['replacement'] for rule in book_rules(self.rules, self.directory)
                                      if rule['term'] == term and rule['enabled'] and not rule.get('use_original')))
         if choices != self._reading_choices:
             self._reading_choices = choices
             self.reading_menu.delete(0, 'end')
             for replacement in choices:
                 self.reading_menu.add_command(label=f'{display_pinyin(replacement)} · {replacement}',
-                    command=lambda text=replacement: self.fields['replacement'].set(text))
+                    command=lambda text=replacement: self.choose_saved_reading(text))
         if choices:
             self.reading_picker.grid()
         else:
             self.reading_picker.grid_remove()
+
+    def choose_saved_reading(self, text):
+        # 由局部记录拼出的默认值也可能与菜单项相同。主动选取即确认完整目标。
+        self.fields['replacement'].set(text)
+        self.flush_autosave(force=True)
 
     def close(self):
         if self.busy:
@@ -744,19 +770,8 @@ class PronunciationDialog:
                 self.sample_text.tag_add('term', f'1.0+{local}c', f'1.0+{local+len(term)}c')
             except ValueError:
                 pass
-        offset = None
-        reading = ''
-        if self.current_items:
-            item = self.current_items[self.occurrence_position]
-            if value == item['context'] and term == item['term']:
-                offset = item.get('context_offset')
-                if crosses_known_word(value, offset, offset+len(term)):
-                    reading = '跨词片段'
-                if term in ('一行', '重重'):
-                    reading = reading or item['suggested_reading']
-        self.pinyin_text['term'].set(reading or contextual_pinyin(term, value, offset))
-        self.pinyin_text['replacement'].set(display_pinyin(self.fields['replacement'].get()))
-        self.target_caption.set(term + ('  ·  ' + self.pinyin_text['term'].get() if term else ''))
+        self.replacement_pinyin.set(display_pinyin(self.fields['replacement'].get()))
+        self.target_caption.set(term)
         trimmed = bool(self.current_items and value != self.current_items[self.occurrence_position]['context'])
         self.restore_sample_btn.grid() if trimmed else self.restore_sample_btn.grid_remove()
         replacement = self.fields['replacement'].get().strip()
@@ -776,6 +791,10 @@ class PronunciationDialog:
         self.update_state()
         self.schedule_sentence_preview()
         self.schedule_autosave()
+        if self.dirty():
+            self.status.set('等待保存…' if not self.save_hint.get() else '')
+        elif self.status.get() == '等待保存…':
+            self.status.set('')
 
     def ensure_single_scope(self, *_args):
         if not self._loading and is_single_hanzi(self.fields['term'].get().strip()) and self.current_items:
@@ -827,15 +846,25 @@ class PronunciationDialog:
         self.refresh_reading_picker(original)
         self.scope_combo.grid_remove()
         self.local_scope_frame.grid_remove()
-        self.scope_impact_label.grid_remove()
+        if self.scope.get() != self.here_label and self.fields['term'].get().strip() and not self._library_rule_id:
+            self.scope_impact_label.grid()
+        else:
+            self.scope_impact_label.grid_remove()
         self.select_phrase_btn.pack_forget()
         self.next_word_btn.pack_forget()
         self.save_btn.pack_forget()
         self.discard_btn.pack_forget()
         self.rebuild_btn.pack_forget()
         self.candidate_btn.pack(side='left', padx=(6, 0)) if not original else self.candidate_btn.pack_forget()
+        production_available = item and self.app.current_qwen_options() is not None
+        if production_available:
+            self.production_preview_btn.pack(side='right', padx=(6, 0))
+            self.production_preview_btn.configure(state='disabled' if self.busy else 'normal')
+        else:
+            self.production_preview_btn.pack_forget()
         if not self.busy:
-            self.original_btn.configure(state='normal' if self.fields['sample'].get().strip() else 'disabled')
+            has_preview = self.fields['sample'].get().strip() or (production_available and self.production_preview.get())
+            self.original_btn.configure(state='normal' if has_preview else 'disabled')
             self.candidate_btn.configure(state='normal' if not error else 'disabled')
         _, saved, record = next(iter_location_details([item], self.rules, self.directory, self.confirmed)) if item else (None, ('原音', ''), None)
         self.state.set(' · '.join(saved))
@@ -996,10 +1025,12 @@ class PronunciationDialog:
             self.status.set('无法定位修改：' + str(error))
 
     def schedule_matches(self):
+        self._last_match_key = (self.fields['term'].get().strip(), self.scope.get())
         self._count_revision += 1
+        self.match_text.set('')
         if self._count_job is not None:
             self.window.after_cancel(self._count_job)
-        self._count_job = self.window.after(500, self.preview_matches)
+        self._count_job = self.window.after(200, self.preview_matches)
 
     def library_click(self, event):
         row = self.tree.identify_row(event.y)
@@ -1129,8 +1160,7 @@ class PronunciationDialog:
             if identity in existing and previous.get(identity) == rule:
                 continue
             if rule.get('use_original'):
-                reading = original_reference_pinyin(rule['term'], rule['sample'])
-                pronunciation = f'原音 · {reading}' if reading else '原音'
+                pronunciation = '原音'
             else:
                 reading = display_pinyin(rule['replacement'])
                 pronunciation = f"{rule['replacement']} · {reading}" if reading else rule['replacement']
@@ -1158,9 +1188,10 @@ class PronunciationDialog:
     def refresh_reading_results(self):
         """保存已完成。计算列表的新状态，Tk 控件只在界面线程更新。"""
         from pronunciation_scan_dialog import prepare_book_review
-        from pronunciation_preflight import pending_auditions
+        from pronunciation_preflight import pending_auditions, pending_samples
 
         groups, results = self.check_panel.groups, self.manual_panel.results
+        settings = review_settings(self.app)
         rules, directory, confirmed = self.rules, self.directory, self.confirmed
         preflight = getattr(self.app, 'pronunciation_preflight', None)
         home = None
@@ -1169,9 +1200,13 @@ class PronunciationDialog:
         size = sum(map(len, groups)) + len(results) + (sum(map(len, home[1])) if home else 0)
 
         def compute():
-            book_review = prepare_book_review(groups, rules, directory, confirmed)
+            history = review_history(rules, *settings, directory=directory)
+            book_review = prepare_book_review(groups, rules, directory, confirmed, history)
             readings = location_details(results, rules, directory, confirmed)
-            count = len(pending_auditions(home[1], rules, directory, confirmed)) if home else None
+            count = None
+            if home:
+                count = len(pending_samples(book_review[1].samples) if home[1] is groups else
+                            pending_auditions(home[1], rules, directory, confirmed, history))
             return book_review, readings, count
 
         def apply(prepared):
@@ -1311,7 +1346,7 @@ class PronunciationDialog:
             value.set(rule[key])
         if rule.get('use_original'):
             self.fields['replacement'].set(rule.get('alternative', ''))
-        self.scope.set(self.here_label if rule.get('occurrence') else self.book_label if rule['book'] else '所有书籍')
+        self.scope.set(self.rule_scope(rule))
         # 词条中的旧音色仅作记录，试听始终读取主界面设置。
         self.enabled.set(rule['enabled'])
         self.version.set('corrected' if not rule.get('use_original') else 'original')
@@ -1343,13 +1378,31 @@ class PronunciationDialog:
             raise ValueError('请在原句里选中要修改的那一个字，再点“使用纠音”。')
         return hits[0]
 
+    def rule_scope(self, rule):
+        if not rule or rule.get('occurrence'):
+            return self.here_label
+        return self.book_label if rule['book'] else '所有书籍'
+
+    def editing_rule_id(self):
+        # 在原句中收窄范围或改选词语时，保留原共享词条。
+        if getattr(self, '_source_panel', None) and not self._library_rule_id:
+            current = next((rule for rule in self.rules if rule['id'] == self.current_id), None)
+            if current and self.fields['term'].get().strip() != current['term']:
+                return None
+            if current and not current.get('occurrence'):
+                scope = self.scope.get()
+                if scope == self.here_label or (scope == self.book_label and not current['book']):
+                    return None
+        return self.current_id
+
     def draft_rule(self):
         rule = {key: value.get().strip() for key, value in self.fields.items()}
-        rule.update(id=self.current_id or 'draft', voice=VOICE_MAPPING.get(self.voice.get(), self.voice.get()),
+        identity = self.editing_rule_id()
+        rule.update(id=identity or 'draft', voice=VOICE_MAPPING.get(self.voice.get(), self.voice.get()),
                     book=book_key(self.directory) if self.scope.get() != '所有书籍' else '',
                     enabled=self.enabled.get(), reading=display_pinyin(rule['replacement']),
                     validation=f'手动保存，{date.today().isoformat()}；不代表发音已验证')
-        old = next((item for item in self.rules if item['id'] == self.current_id), None)
+        old = next((item for item in self.rules if item['id'] == identity), None)
         if old and old.get('origin'):
             rule['origin'] = deepcopy(old['origin'])
         if self.current_items:
@@ -1358,7 +1411,6 @@ class PronunciationDialog:
             if 'source_hash' in item:
                 rule.setdefault('origin', origin_for(item, self.directory, self.target_offset()))
         if self.scope.get() == self.here_label:
-            old = next((item for item in self.rules if item['id'] == self.current_id), None)
             if not rule['enabled'] and old and old['term'] == rule['term'] and old.get('occurrence'):
                 # 停用词条只编辑读法时保留原有绑定，不要求先启用或重新读取正文。
                 rule['occurrence'] = dict(old['occurrence'])
@@ -1371,13 +1423,100 @@ class PronunciationDialog:
                 raise ValueError('原文已变化，请重新查找这一处。')
         return rule
 
+    def replaced_rules(self, draft, rules):
+        """试听和保存使用同一组冲突项，其他位置的局部例外原样保留。"""
+        book = book_key(self.directory)
+        positioned = self.current_items and not self._library_rule_id and draft['enabled']
+        shared = not draft.get('occurrence')
+        if positioned:
+            item = self.current_items[self.occurrence_position]
+            start = self.target_offset()
+            end = start + len(draft['term'])
+        for old in rules:
+            if old['id'] == draft['id'] or rule_key(old) == rule_key(draft):
+                yield old
+                continue
+            if not positioned or old['book'] != book:
+                continue
+            pos = old.get('occurrence')
+            if not pos:
+                if shared and not draft['book'] and old['term'] == draft['term']:
+                    yield old
+                continue
+            if (pos['source'] != item['source'] or pos['raw_hash'] != item['source_hash']
+                    or (old.get('use_original') and not old['enabled'])):
+                continue
+            left = pos['raw_offset']
+            right = left + len(old['term'])
+            if crosses_selection(start, end, left, right):
+                yield old
+            elif (shared and start <= left and right <= end
+                  and not (old.get('use_original') and draft.get('use_original'))):
+                yield old
+
+    def reading_plan(self, rule, stored):
+        replaced = list(self.replaced_rules(rule, stored))
+        removed = {old['id'] for old in replaced}
+        remaining = [old for old in stored if old['id'] not in removed]
+        return replaced, resolve_rules(remaining + [rule], '', self.directory)
+
+    def save_reading(self, rule, stored):
+        replaced, applicable = self.reading_plan(rule, stored)
+        if rule['enabled'] and self.current_items and not self._library_rule_id:
+            item = self.current_items[self.occurrence_position]
+            raw = validate_finding(self.directory, item)
+            validate_reading_target(raw, item['source'], self.target_offset(), rule, applicable)
+        target = next((old for old in replaced if rule_key(old) == rule_key(rule)), None)
+        conflicts = [old for old in replaced if old['id'] != rule['id'] and
+                     (old['term'] != rule['term'] or old['replacement'] != rule['replacement']
+                      or old['enabled'] != rule['enabled'])]
+        if conflicts:
+            def describe(entry):
+                value = '原音' if entry.get('use_original') else entry['replacement']
+                state = '' if entry['enabled'] else '（已停用）'
+                return f"{self.rule_scope(entry)} · {entry['term']} → {value}{state}"
+            previous = '\n'.join(map(describe, conflicts))
+            message = f"将用以下读法\n{describe(rule)}\n\n替换已有记录\n{previous}"
+            if not ask_replace_reading(self.window, message):
+                self._loading = True
+                try:
+                    if self.current_items and not self._library_rule_id:
+                        previous = (self._selected_target or {}).get('previous')
+                        if previous:
+                            self.current_items[self.occurrence_position] = previous
+                            self._selected_target = None
+                        self.set_finding_rule(self.current_items[self.occurrence_position])
+                        self._baseline = self.form_state()
+                    elif self._library_rule_id:
+                        self.load_rule(next(old for old in stored if old['id'] == self._library_rule_id))
+                    else:
+                        self.reset_form()
+                finally:
+                    self._loading = False
+                self.schedule_matches()
+                self.update_state()
+                self.schedule_sentence_preview()
+                self.status.set('已取消修改，原有读法不变。')
+                return False
+        if target:
+            rule['id'] = target['id']
+            if target.get('origin') and target not in conflicts:
+                rule['origin'] = target['origin']
+        self.record_review_source(rule)
+        self.current_id = self.store.upsert(rule, superseded=[old['id'] for old in replaced])
+        if getattr(self, '_selected_target', None):
+            self._selected_target.pop('previous', None)
+        if getattr(self, '_library_rule_id', None):
+            self._library_rule_id = self.current_id
+        return True
+
     def preview_rules(self):
         rules = list(self.rules)
         if self.fields['term'].get().strip() and self.fields['replacement'].get().strip():
             draft = self.draft_rule()
             if hasattr(self, 'version'):
                 draft['enabled'] = True  # 两版试听独立于最终选择，可比较尚未采用的读法。
-            rules = [rule for rule in rules if rule['id'] != self.current_id and rule_key(rule) != rule_key(draft)] + [draft]
+            return self.reading_plan(draft, rules)[1]
         return resolve_rules(rules, '', self.directory)
 
     def compose_sentence(self):
@@ -1405,6 +1544,9 @@ class PronunciationDialog:
         revision, identity = self._location_revision, rule['id']
         self._preferred_location = prefer
         directory, rules = self.directory, list(self.rules)
+        # Tk 可能在下一轮才派发旧行的选中事件。先清除旧选择，避免定位期间
+        # 把词库编辑误当成重新点击了正文，进而套用另一条读法。
+        self.manual_panel.clear_selection()
         self.current_items = []
         self.update_occurrence_controls()
         self.rebuild_btn.configure(state='disabled')
@@ -1454,27 +1596,38 @@ class PronunciationDialog:
         self._cancel.set()
         self.status.set('正在停止试听…')
 
+    def preview_mode_changed(self):
+        self.status.set('将按整章转换的分段试听目标词所在片段。' if self.production_preview.get()
+                        else '将试听上方显示的例句。')
+        self.update_state()
+
     def preview(self, candidate):
         if self.busy:
             if candidate == self.active_preview:
                 self.stop_preview()
             return
-        term, replacement, sample, voice = self.signature()[:4]
-        error = preview_input_error(term, replacement, sample, False)
-        if error:
-            self.status.set(error)
-            return
-        signature = self.signature() if candidate else self.signature()[2:]
+        signature = self.signature()
+        term, replacement, sample, voice = signature[:4]
+        signature = signature if candidate else signature[2:]
         try:
-            qwen_options = self.app.current_qwen_options() if hasattr(self.app, 'current_qwen_options') else None
-            item = self.preview_finding() if self.current_items else None
+            qwen_options = self.app.current_qwen_options()
+            production = qwen_options is not None and self.current_items and self.production_preview.get()
             rules = self.preview_rules() if candidate else []
-            audition_text = self.fields['sample'].get()
-            original, corrected, effects = sentence_preview(audition_text, rules, self.directory, item)
-            if candidate and not effects:
-                self.status.set('本句暂无可试听的纠音，请先填写替代文字或添加词条。')
-                return
-            text = corrected if candidate else original
+            if production:
+                item = self.current_items[self.occurrence_position]
+                finding = dict(item, term=term, offset=self.target_offset())
+                text = qwen_production_preview(self.directory, finding, rules, require_correction=candidate)
+            else:
+                error = preview_input_error(term, replacement, sample, False)
+                if error:
+                    self.status.set(error)
+                    return
+                item = self.preview_finding() if self.current_items else None
+                original, corrected, effects = sentence_preview(self.fields['sample'].get(), rules, self.directory, item)
+                if candidate and not effects:
+                    self.status.set('本句暂无可试听的纠音，请先填写替代文字或添加词条。')
+                    return
+                text = corrected if candidate else original
         except (OSError, UnicodeError, ValueError) as error:
             self.status.set('无法试听：' + str(error))
             return
@@ -1484,7 +1637,8 @@ class PronunciationDialog:
         self._cancel.clear()
         self.original_btn.configure(text='停止原文' if not candidate else '试听原文', state='normal' if not candidate else 'disabled')
         self.candidate_btn.configure(text='停止纠音' if candidate else '试听纠音', state='normal' if candidate else 'disabled')
-        self.status.set('正在生成纠音版…' if candidate else '正在生成原文版…')
+        version = '纠音版' if candidate else '原文版'
+        self.status.set(f'正在生成{version}试听片段…' if production else f'正在生成{version}…')
         self.update_state()
 
         def worker():
@@ -1618,12 +1772,11 @@ class PronunciationDialog:
                 self.match_text.set(str(error))
             return
         revision = self._count_revision
-        generic = self.scope.get() == '所有书籍'
         self.match_text.set('正在检查当前书…')
         def worker():
             try:
                 files, hits = count_rule_matches(self.directory, term)
-                result = f'当前书有 {files} 个章节、{hits} 处字面匹配（不只当前原句）。' + ('通用词条也会用于其他书籍。' if generic else '')
+                result = f'本书找到 {hits} 处相同文字，涉及 {files} 章'
             except (OSError, UnicodeError) as error:
                 result = '范围检查失败：' + str(error)
             self._events.put(('matches', (revision, result)))
@@ -1642,16 +1795,10 @@ class PronunciationDialog:
             rule = self.draft_rule()
             if rule['enabled'] and not rule.get('occurrence') and shared_phrase_error(rule['term']):
                 raise ValueError(shared_phrase_error(rule['term']))
-            rule['id'] = self.current_id or ''
+            rule['id'] = self.editing_rule_id() or ''
             stored = self.store.load()
-            target = next((item for item in stored if rule_key(item) == rule_key(rule)), None)
-            if target and target['id'] != self.current_id:
-                if target['replacement'] != rule['replacement'] or target['enabled'] != rule['enabled']:
-                    raise ValueError('该范围已有不同读法，请在纠音记录中编辑它。')
-                rule['id'] = target['id']
-                if target.get('origin'):
-                    rule['origin'] = target['origin']
-            self.current_id = self.store.upsert(rule, replacing=self.current_id)
+            if not self.save_reading(rule, stored):
+                return False
             if getattr(self, 'update_store', None):
                 self.track_rule_change(stored)
             if self.current_items and not preserve_location:
@@ -1668,6 +1815,12 @@ class PronunciationDialog:
         except (OSError, UnicodeError, ValueError) as error:
             self.status.set('无法保存：' + str(error))
             return False
+
+    def record_review_source(self, rule):
+        if self.current_items and rule['enabled']:
+            item = self.current_items[self.occurrence_position]
+            rule['review_engine'] = review_settings(getattr(self, 'app', None))[0]
+            rule['sample_offset'] = item['context_offset'] + self.target_offset() - item['offset']
 
     def confirm_choice(self):
         if self.version.get() == 'corrected' and self._library_rule_id and not self.enabled.get():
@@ -1687,13 +1840,15 @@ class PronunciationDialog:
                     raise ValueError('请先选择一处原文。')
                 before = self.store.load()
                 if item:
-                    rule = original_choice_rule(self.directory, item, before,
-                        self.fields['term'].get().strip(), self.target_offset(), self.voice.get())
-                    rule['origin'] = origin_for(item, self.directory, self.target_offset())
+                    term, offset = self.fields['term'].get().strip(), self.target_offset()
+                    rule = original_choice_rule(self.directory, item, before, term, offset, self.voice.get(),
+                                                reselect=not self._library_rule_id)
+                    rule['origin'] = origin_for(item, self.directory, offset)
                 else:
                     old = next(rule for rule in before if rule['id'] == self._library_rule_id)
                     rule = dict(old, replacement=old['term'], use_original=True)
-                previous = next((old for old in before if old['id'] == self.current_id), None)
+                identity = self.editing_rule_id()
+                previous = next((old for old in before if old['id'] == identity), None)
                 if previous and previous.get('origin'):
                     rule['origin'] = previous['origin']
                 if self._library_rule_id:
@@ -1704,15 +1859,9 @@ class PronunciationDialog:
                         raise ValueError(error)
                     rule.pop('occurrence', None)
                     rule['book'] = '' if self.scope.get() == '所有书籍' else book_key(self.directory)
-                rule['id'] = self.current_id or rule['id']
-                target = next((old for old in before if rule_key(old) == rule_key(rule)), None)
-                if target and target['id'] != rule['id']:
-                    if target['replacement'] != rule['replacement'] or target['enabled'] != rule['enabled']:
-                        raise ValueError('该范围已有不同读法，请在纠音记录中编辑它。')
-                    rule['id'] = target['id']
-                    if target.get('origin'):
-                        rule['origin'] = target['origin']
-                self.current_id = self.store.upsert(rule, replacing=self.current_id)
+                rule['id'] = identity or ''
+                if not self.save_reading(rule, before):
+                    return False
                 self._loading = True
                 self.fields['replacement'].set(rule.get('alternative', ''))
                 self._loading = False
@@ -1724,6 +1873,15 @@ class PronunciationDialog:
                 self._source_panel.reflect(item)
             self.update_state()
             self.status.set('已自动保存')
+            if item and self._source_panel and not self._library_rule_id:
+                target = dict(item, term=self.fields['term'].get().strip(), offset=self.target_offset())
+                target['context_offset'] += target['offset'] - item['offset']
+                _, (_, approval), effective = next(iter_location_details(
+                    [target], self.rules, self.directory, self.confirmed))
+                if not effective or effective['id'] != self.current_id:
+                    self.status.set('记录已保存，当前位置有其他规则优先。请检查纠音记录。')
+                elif approval == '已核准':
+                    self.status.set('已核准，保留原音。' if self.version.get() == 'original' else '已自动保存，已核准。')
             return True
         except (OSError, ValueError) as error:
             self._loading = False
@@ -1878,10 +2036,7 @@ class PronunciationDialog:
         matches = rule_matches(finding['context'], applicable, finding['source'], finding.get('source_hash'),
             finding['offset']-start, coordinates='raw')
         rule = covering_record(finding, applicable)
-        positioned = bool(getattr(self, '_source_panel', None))
         self.current_id = rule['id'] if rule else None
-        if positioned and rule and not rule.get('occurrence'):
-            self.current_id = None  # 浏览位置时不把共享词条改绑为局部规则。
         self.fields['term'].set(rule['term'] if rule else finding['term'])
         self.fields['replacement'].set(rule.get('alternative', '') if rule and rule.get('use_original') else rule['replacement'] if rule else '')
         if not rule:
@@ -1895,14 +2050,14 @@ class PronunciationDialog:
                     cursor = b
                 self.fields['replacement'].set(text + finding['context'][cursor:start+len(finding['term'])])
         self.fields['reading'].set(rule['reading'] if rule else '')
-        self.scope.set(self.here_label if positioned or not rule or rule.get('occurrence') else '所有书籍' if not rule['book'] else self.book_label)
+        self.scope.set(self.rule_scope(rule))
         self.enabled.set(rule['enabled'] if rule else True)
         if hasattr(self, 'version'):
             state = location_states([finding], self.rules, self.directory, self.confirmed)[finding['review_id']]
             self.version.set('corrected' if state == '已设纠音' else 'original')
         return rule
 
-    def use_selected_phrase(self):
+    def use_selected_phrase(self, *, mode='corrected', scope=None):
         try:
             selection = self.sample_text.get('sel.first', 'sel.last')
             phrase = selection.strip()
@@ -1944,31 +2099,40 @@ class PronunciationDialog:
             self.current_group = None
             self.clear_check_selection()
         self.current_id = existing['id'] if existing else None
-        if positioned and existing and not existing.get('occurrence'):
-            self.current_id = None
         self._library_rule_id = existing['id'] if existing and not positioned else None
         self._location_revision += 1
-        self._selected_target = dict(source=item['source'], offset=offset, term=phrase)
+        self._selected_target = dict(source=item['source'], offset=offset, term=phrase,
+                                     previous=(self._selected_target or {}).get('previous', item))
         self.fields['term'].set(phrase)
         self.fields['replacement'].set(existing.get('alternative', '') if existing and existing.get('use_original') else existing['replacement'] if existing else '')
         self.fields['reading'].set(existing['reading'] if existing else '')
-        self.scope.set(self.here_label if positioned or not existing or existing.get('occurrence') or is_single_hanzi(phrase) else self.book_label if existing['book'] else '所有书籍')
+        old_scope = self.rule_scope(existing)
+        # 新选区直接保留原音时先限于本处。若用户明确点击范围，改用其选择。
+        requested = scope or (self.here_label if mode == 'original' else old_scope)
+        if (mode == 'original' and existing and not existing.get('use_original')
+                and not existing.get('occurrence') and requested != self.here_label):
+            # 选区新带入的共享纠音需要先确认，不能由范围按钮静默覆盖。
+            self.current_id = None
+        self.scope.set(self.here_label if is_single_hanzi(phrase) else requested)
         self.enabled.set(existing['enabled'] if existing else True)
         if hasattr(self, 'version'):
-            self.version.set('corrected')
+            self.version.set(mode)
         self._loading = False
         if existing:
-            old_scope = self.here_label if existing.get('occurrence') else self.book_label if existing['book'] else '所有书籍'
             self._baseline = self.form_state() if positioned else self.form_state()[:3] + (old_scope, self.enabled.get()) + ((self.version.get(),) if hasattr(self, 'version') else ())
         else:
             self._baseline = ()
         self.update_occurrence_controls()
         self.update_state()
+        self.schedule_matches()
         self.schedule_sentence_preview()
         if positioned:
             self._source_panel.reflect(item)
+        self.sample_text.tag_remove('sel', '1.0', 'end')
         self.status.set(f'已选中“{phrase}”')
-        self.window.after_idle(self.reveal_replacement)
+        if mode == 'corrected':
+            self.window.after_idle(self.reveal_replacement)
+        return True
 
     def render_occurrence(self):
         self._selected_target = None
@@ -2021,6 +2185,7 @@ class PronunciationDialog:
                 self._loading = False
                 self._baseline = self.form_state()
                 self.update_state()
+            self.schedule_matches()
             self.status.set('已切换原句，带入对应已保存规则。' if clean else '当前原句已切换，保留纠音草稿；保存只替换填写的完整词组。')
 
     def import_finding(self, item):

@@ -1,7 +1,8 @@
-"""离线词组拼音；仅供核对，不代表 Edge TTS 的实际发声。"""
+"""供核对的离线词组拼音，实际发声由朗读引擎决定。"""
 from functools import lru_cache
 import re
-from pypinyin import lazy_pinyin, Style
+from pypinyin import lazy_pinyin, pinyin, Style
+from pronunciation_check import HEAVY_ACTION_SUFFIX, scan_text
 
 _AMBIGUOUS = {
     '重重': 'chóng chóng / zhòng zhòng',
@@ -21,19 +22,23 @@ def display_pinyin(text):
     if text in _AMBIGUOUS:
         return _AMBIGUOUS[text]
     # 补充本项目已明确区分的动作语境，避免默认词组“重重”读法误导。
-    if re.match(r'重重地?[踹打摔砸落赏]', text):
-        return 'zhòng zhòng ' + ' '.join(lazy_pinyin(text[2:], style=Style.TONE))
+    if re.match(rf'重重{HEAVY_ACTION_SUFFIX}', text):
+        prefix, action = ('zhòng zhòng de', text[3:]) if text.startswith('重重地') else ('zhòng zhòng', text[2:])
+        return prefix + ' ' + ' '.join(lazy_pinyin(action, style=Style.TONE))
     return ' '.join(lazy_pinyin(text, style=Style.TONE))
 
 
 def contextual_pinyin(text, context, offset=None):
     """明确搭配优先；没有可定位的语境时保留候选，不猜实际发声。"""
     text = text.strip()
+    if len(text) == 1 and text not in _AMBIGUOUS:
+        readings = pinyin(text, style=Style.TONE, heteronym=True, errors='ignore')
+        if readings:
+            return ' / '.join(readings[0])
     if text in ('降', '能降', '不降'):
         return display_pinyin(text)
     if text not in _AMBIGUOUS or not context:
         return display_pinyin(text)
-    from pronunciation_check import scan_text
     start = context.find(text) if offset is None else offset
     for finding in scan_text(context):
         if finding['term'] == text and finding['offset'] == start and finding['suggested_reading']:

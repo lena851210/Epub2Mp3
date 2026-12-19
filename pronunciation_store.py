@@ -33,6 +33,12 @@ def book_key(directory):
     return str(Path(directory).expanduser().resolve()) if directory else ""
 
 
+def book_rules(rules, directory):
+    """纠音记录、建议和可选读法使用同一书籍边界。"""
+    current = book_key(directory)
+    return [rule for rule in rules if not rule['book'] or rule['book'] == current]
+
+
 def builtin_rules():
     return [{"id": "hold-breath", "term": "屏住", "replacement": "丙住",
              "reading": "bǐng zhù", "voice": "zh-CN-YunjianNeural", "book": "",
@@ -41,6 +47,8 @@ def builtin_rules():
 
 
 def validate_rule(rule):
+    if 'engine' in rule and rule['engine'] not in ('Edge', 'Qwen'):
+        raise ValueError('纠音记录的朗读引擎无效')
     for key in ("id", "term", "replacement", "reading", "voice", "book", "sample", "validation"):
         if not isinstance(rule.get(key), str):
             raise ValueError(f"词条字段不完整：{key}")
@@ -90,14 +98,20 @@ def validate_rule(rule):
 
 
 class PronunciationStore:
-    def __init__(self, path):
+    def __init__(self, path, engine='Edge'):
         self.path = Path(path)
+        if engine not in ('Edge', 'Qwen'):
+            raise ValueError('未知朗读引擎')
+        self.engine = engine
 
     def load(self):
+        return [r for r in self._load_all() if r.get('engine', self.engine) == self.engine]
+
+    def _load_all(self):
         if not self.path.exists():
             return builtin_rules()
         data = json.loads(self.path.read_text(encoding='utf-8'))
-        if not isinstance(data, dict) or data.get('version') not in (1, 2, 3, 4, 5) or not isinstance(data.get('rules'), list):
+        if not isinstance(data, dict) or data.get('version') not in (1, 2, 3, 4, 5, 6) or not isinstance(data.get('rules'), list):
             raise ValueError('纠音词库格式无效，请保留文件并检查备份')
         rules = data['rules']
         for rule in rules:
@@ -107,7 +121,7 @@ class PronunciationStore:
         # 旧版同一词组可能按音色重复保存；相同处理合并，有冲突则保留文件并报错。
         merged = {}
         for rule in rules:
-            key = rule_key(rule)
+            key = rule.get('engine'), rule_key(rule)
             previous = merged.get(key)
             if previous and (previous['replacement'], previous['enabled']) != (rule['replacement'], rule['enabled']):
                 raise ValueError('旧词库存在同词不同音色的冲突规则，请先备份并整理：' + rule['term'])
@@ -116,15 +130,26 @@ class PronunciationStore:
 
     def save(self, rules):
         # 先加载以验证原文件，损坏时不静默覆盖。
-        self.load()
+        stored = self._load_all()
+        rules = list(rules)
         for rule in rules:
             validate_rule(rule)
+        # 旧记录继续共享。首次在某个引擎修改或删除时，另一边保留原有读法。
+        other = 'Qwen' if self.engine == 'Edge' else 'Edge'
+        previous = {r['id']: r for r in stored if 'engine' not in r}
+        unchanged = {r['id'] for r in rules if r == previous.get(r['id'])}
+        rules = [dict(r, engine=self.engine) if r['id'] not in unchanged else r
+                 for r in rules]
+        rules.extend(r for r in stored if r.get('engine') == other)
+        rules.extend(dict(r, id=uuid4().hex, engine=other) for r in previous.values() if r['id'] not in unchanged)
         if len({r['id'] for r in rules}) != len(rules):
             raise ValueError('词条编号重复')
         self.path.parent.mkdir(parents=True, exist_ok=True)
         version = 4 if any(rule.get('use_original') for rule in rules) else 3
         if any(rule.get('use_original') and not rule.get('occurrence') for rule in rules):
             version = 5
+        if any('engine' in rule for rule in rules):
+            version = 6
         if self.path.exists():
             data = json.loads(self.path.read_text(encoding='utf-8'))
             version = max(version, data['version'])
@@ -144,13 +169,15 @@ class PronunciationStore:
             if os.path.exists(name):
                 os.unlink(name)
 
-    def upsert(self, rule, replacing=None):
+    def upsert(self, rule, replacing=None, *, superseded=()):
         rule = deepcopy(rule)
         rule['id'] = rule.get('id') or uuid4().hex
         validate_rule(rule)
         validate_synthesis_rules([rule])
         rules = self.load()
-        rules = [r for r in rules if r['id'] not in (rule['id'], replacing)]
+        rule['engine'] = self.engine
+        replaced = {rule['id'], replacing, *superseded}
+        rules = [r for r in rules if r['id'] not in replaced]
         if any(rule_key(r) == rule_key(rule) for r in rules):
             raise ValueError('同一书籍范围已有此词，请编辑已有词条')
         rules.append(rule)
@@ -170,7 +197,7 @@ class PronunciationStore:
         if any(item['id'] == rule['id'] or rule_key(item) == rule_key(rule) for item in rules):
             raise ValueError('已有相同词条，未覆盖当前词库。')
         # 恢复原有记录，包括可读取但尚待收窄的旧单字规则；合成入口仍校验启用范围。
-        self.save(rules + [deepcopy(rule)])
+        self.save(rules + [dict(rule, engine=self.engine)])
 
 
 def resolve_rules(rules, voice, directory=''):
@@ -191,7 +218,8 @@ def resolve_rules(rules, voice, directory=''):
 def compile_rule_matcher(rules):
     """同一批文本共享词组正则和按章索引的位置规则。"""
     locations = {}
-    for rule in sorted(rules, key=lambda item: (not item.get('use_original', False), -len(item['term']))):
+    # 同为“仅此处”时，完整搭配优先，避免旧的单字原音挡住整词纠音。
+    for rule in sorted(rules, key=lambda item: (-len(item['term']), not item.get('use_original', False))):
         if rule.get('use_original') and not rule['enabled']:
             continue  # 停用原文保护后，恢复本书／通用词条的正常匹配。
         if position := rule.get('occurrence'):
@@ -245,6 +273,8 @@ def count_rule_matches(directory, term):
         return 0, 0
     chapters, hits = 0, 0
     for path in sorted(Path(directory).glob('*.txt')):
+        if path.is_symlink():
+            continue
         count = path.read_text(encoding='utf-8-sig').count(term)
         if count:
             chapters += 1

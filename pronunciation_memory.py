@@ -1,4 +1,4 @@
-"""原声确认经验：只减少重复提示，不参与朗读替换。"""
+"""读音核准经验只影响建议试听，不参与朗读替换。"""
 import json
 import os
 import re
@@ -10,6 +10,7 @@ from pathlib import Path
 from models import VOICE_MAPPING
 from pronunciation_readings import contextual_pinyin
 from pronunciation_boundaries import crosses_known_word
+from pronunciation_store import book_rules
 
 
 # 这些短词的读法依赖含义；不能从一次确认扩成跨书经验。
@@ -27,6 +28,68 @@ def shared_phrase_error(term):
 
 def voice_key(voice):
     return VOICE_MAPPING.get(voice, voice)
+
+
+def review_settings(app):
+    """仅在界面线程读取引擎和旧记录可识别的本地音色。"""
+    engine = getattr(app, 'engine_var', None)
+    return ('Qwen' if engine and engine.get() == 'Qwen（本地）' else 'Edge',
+            frozenset(getattr(app, '_qwen_voices', ())))
+
+
+def usage_key(item):
+    if item['term'] not in CONTEXT_WORDS:
+        return ''
+    return item['reason'].split('；', 1)[0] if item['suggested_reading'] else '需看原句'
+
+
+def _sample_usage(term, sample, offset):
+    from pronunciation_check import scan_text
+    if term not in CONTEXT_WORDS:
+        return ''
+    for item in scan_text(sample, include_characters=False):
+        if item['offset'] == offset and item['term'] == term:
+            return usage_key(item)
+        if term == '一行' and item['term'] == '干一行爱一行' and offset - item['offset'] in (1, 4):
+            return '职业'
+    return None
+
+
+def review_history(rules, engine, qwen_voices=(), *, directory):
+    """按有效记录的真实出处去重；不把一条共享记录的自动匹配算成多次核准。"""
+    evidence = {}
+    for rule in book_rules(rules, directory):
+        position = rule.get('occurrence') or rule.get('origin')
+        term = rule['term']
+        if not rule['enabled'] or not position or not re.fullmatch(r'[\u3400-\u9fff]{2,20}', term):
+            continue
+        if rule.get('engine', engine) != engine:
+            continue
+        # 旧记录拆分后仍保留当初实际试听的引擎。
+        recorded = rule.get('review_engine')
+        if not recorded:
+            voice = rule['voice']
+            edge = voice_key(voice) in VOICE_MAPPING.values()
+            if edge == (voice in qwen_voices):
+                continue  # 旧音色未知或重名，不能推断。
+            recorded = 'Edge' if edge else 'Qwen'
+        if recorded != engine:
+            continue
+        sample = rule['sample']
+        offset = rule.get('sample_offset')
+        if offset is None and sample.count(term) == 1:
+            offset = sample.index(term)
+        if type(offset) is not int or offset < 0 or not sample.startswith(term, offset):
+            continue
+        if crosses_known_word(sample, offset, offset + len(term)):
+            continue
+        usage = _sample_usage(term, sample, offset)
+        if usage is None:
+            continue
+        location = (position.get('book', rule['book']), position['source'], position['raw_offset'])
+        originals, corrections = evidence.setdefault((term, usage), (set(), set()))
+        (originals if rule.get('use_original') else corrections).add(location)
+    return {key: (len(originals), len(corrections)) for key, (originals, corrections) in evidence.items()}
 
 
 def original_memory_candidate(item, voice, term=None, offset=None):

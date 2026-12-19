@@ -121,7 +121,10 @@ def affected_chapters(before, after):
 
 
 class CorrectionUpdateStore:
-    def __init__(self, path):
+    def __init__(self, path, engine='Edge'):
+        if engine not in ('Edge', 'Qwen'):
+            raise ValueError('未知的朗读引擎')
+        self.pending_key = 'pending_qwen' if engine == 'Qwen' else 'pending'
         self.path = Path(path)
 
     def _load(self):
@@ -135,19 +138,22 @@ class CorrectionUpdateStore:
                 raise ValueError('音频更新记录缺少书籍目录。')
             if identity != _key(book['source_dir'], book['audio_dir']):
                 raise ValueError('音频更新记录的书籍标识不一致。')
-            for kind in ('pending', 'rendered'):
+            # 旧任务沿用原有共享范围，新任务分别记录。两个引擎共用实际输出文件。
+            if 'pending_qwen' not in book:
+                book['pending_qwen'] = deepcopy(book.get('pending'))
+            for kind in ('pending', 'pending_qwen', 'rendered'):
                 if not isinstance(book.get(kind), dict):
                     raise ValueError('音频更新记录缺少章节列表。')
                 for name, item in book[kind].items():
                     if not _chapter(name) or not isinstance(item, dict):
                         raise ValueError('音频更新记录的章节无效。')
-                    if kind == 'pending':
+                    if kind != 'rendered':
                         valid = _digest(item.get('baseline')) and _digest(item.get('current')) and 'baseline' in item and 'current' in item
                     else:
                         valid = bool(item.get('text')) and _digest(item['text']) and isinstance(item.get('file'), list) and len(item['file']) == 5 and all(type(n) is int for n in item['file'])
                     if not valid:
                         raise ValueError('音频更新记录的校验信息无效。')
-                    if kind == 'pending':
+                    if kind != 'rendered':
                         if not isinstance(item.get('blocked', ''), str) or not isinstance(item.get('changes', []), list):
                             raise ValueError('音频更新记录的修改明细无效。')
                         for change in item.get('changes', []):
@@ -174,12 +180,12 @@ class CorrectionUpdateStore:
     @staticmethod
     def _book(data, directory, out_dir):
         return data['books'].setdefault(_key(directory, out_dir), dict(
-            source_dir=book_key(directory), audio_dir=book_key(out_dir), pending={}, rendered={}))
+            source_dir=book_key(directory), audio_dir=book_key(out_dir), pending={}, pending_qwen={}, rendered={}))
 
     def pending(self, directory, out_dir):
         with _LOCK:
             book = self._load()['books'].get(_key(directory, out_dir), {})
-            return deepcopy(book.get('pending', {}))
+            return deepcopy(book.get(self.pending_key, {}))
 
     def latest_book_voice_profile(self, directory, out_dir):
         """Restore the last successful settings independently of later MP3 file changes."""
@@ -197,12 +203,18 @@ class CorrectionUpdateStore:
 
     def latest_correction_audio(self, directory, out_dir, filename):
         """Return the recorded correction audio if the file still matches."""
+        audio, _ = self.correction_audio_status(directory, out_dir, filename)
+        return audio
+
+    def correction_audio_status(self, directory, out_dir, filename):
+        """Read the playable correction version and its pending status together."""
         with _LOCK:
             book = self._load()['books'].get(_key(directory, out_dir), {})
             receipt = book.get('rendered', {}).get(filename, {})
+            pending = filename in book.get(self.pending_key, {})
             if receipt.get('archive') and _receipt_matches_file(receipt, out_dir, None):
-                return Path(out_dir) / '纠音备份' / receipt['archive']
-            return None
+                return Path(out_dir) / '纠音备份' / receipt['archive'], pending
+            return None, pending
 
     def record_change(self, directory, out_dir, before, after):
         """逐章比较实际朗读正文；同章多次变动合并，停用和删除也计入。"""
@@ -230,15 +242,17 @@ class CorrectionUpdateStore:
             for name, (old, new, positions) in changes.items():
                 current_stamp, blocked = _output_state(out_dir, name)
                 receipt = book['rendered'].get(name)
-                baseline = book['pending'].get(name, {}).get('baseline', old)
-                if new == baseline or (not blocked and receipt and receipt['text'] == new
-                                       and _receipt_matches_file(receipt, out_dir, current_stamp)):
-                    book['pending'].pop(name, None)
+                baseline = book[self.pending_key].get(name, {}).get('baseline', old)
+                # 两个引擎共用同一份音频，另一引擎可能已在此期间重新生成。
+                if not blocked and receipt and _receipt_matches_file(receipt, out_dir, current_stamp):
+                    baseline = receipt['text']
+                if new == baseline:
+                    book[self.pending_key].pop(name, None)
                 else:
-                    details = merge_changes(book['pending'].get(name, {}).get('changes', []), positions)
-                    book['pending'][name] = dict(baseline=baseline, current=new, changes=details, blocked=blocked)
+                    details = merge_changes(book[self.pending_key].get(name, {}).get('changes', []), positions)
+                    book[self.pending_key][name] = dict(baseline=baseline, current=new, changes=details, blocked=blocked)
             self._save(data)
-            return deepcopy(book['pending'])
+            return deepcopy(book[self.pending_key])
 
     def refresh_targets(self, directory, out_dir, rules):
         """准备更新前重新核对正文；外部修改 TXT 后不沿用旧的目标摘要。"""
@@ -260,9 +274,9 @@ class CorrectionUpdateStore:
             if not book:
                 return {}
             for name, (digest, source_error) in checked.items():
-                if book['pending'].get(name) == snapshot[name]:
+                if book[self.pending_key].get(name) == snapshot[name]:
                     if source_error:
-                        book['pending'][name]['blocked'] = source_error
+                        book[self.pending_key][name]['blocked'] = source_error
                         continue
                     receipt = book['rendered'].get(name)
                     try:
@@ -271,12 +285,12 @@ class CorrectionUpdateStore:
                         stamp, blocked = None, str(error)
                     if (not blocked and receipt and receipt['text'] == digest
                             and _receipt_matches_file(receipt, out_dir, stamp)):
-                        book['pending'].pop(name)
+                        book[self.pending_key].pop(name)
                     else:
-                        book['pending'][name]['current'] = digest
-                        book['pending'][name]['blocked'] = blocked
+                        book[self.pending_key][name]['current'] = digest
+                        book[self.pending_key][name]['blocked'] = blocked
             self._save(data)
-            return deepcopy(book['pending'])
+            return deepcopy(book[self.pending_key])
 
     def generated(self, directory, out_dir, filename, prepared_text, *, voice_profile=None, archive=None):
         """只在完整 MP3 成功发布后调用；旧任务不能清除后来的纠音变动。"""
@@ -300,7 +314,7 @@ class CorrectionUpdateStore:
                 book['rendered'][filename]['archive'] = output.name
             if voice_profile is not None:
                 book['rendered'][filename]['voice_profile'] = voice_profile
-            pending = book['pending'].get(filename)
+            pending = book[self.pending_key].get(filename)
             if pending and pending['current'] == digest:
-                book['pending'].pop(filename)
+                book[self.pending_key].pop(filename)
             self._save(data)

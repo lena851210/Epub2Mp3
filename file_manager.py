@@ -49,11 +49,6 @@ def display_task_progress(status_text: str) -> str:
     return f"{match.group(1)} / {match.group(2)}" if match else ""
 
 
-def is_selection_column_hit(region: str, column: str) -> bool:
-    """Treeview 的 #0 列属于 tree 区域；整个选择单元格都应可点击。"""
-    return column == "#0" and region in {"tree", "cell"}
-
-
 def resolve_scanned_selection(current: bool, scanned: bool, user_overridden: bool) -> bool:
     """后台音频检查不得覆盖用户已经明确做出的选择。"""
     return current if user_overridden else scanned
@@ -67,7 +62,9 @@ CHAPTER_COLUMNS = {
 CHAPTER_STATUS_ORDER = (
     "正在处理", "本轮排队", "待更新", "失败 / 停止", "未生成", "已生成", "已跳过", "正在检查",
 )
-CHAPTER_STATUS_FILTERS = ("全部状态", "本轮任务", *CHAPTER_STATUS_ORDER)
+CHAPTER_STATUS_FILTERS = (
+    "全部状态", "本轮任务", "正在处理", "待更新", "失败 / 停止", "未生成", "已生成", "已跳过",
+)
 
 
 def chapter_sort_key(filename: str):
@@ -120,6 +117,11 @@ class FileManagerMixin:
         self._chapter_filter = "全部状态"
         self._chapter_task_files = set()
         self._chapter_view_job = None
+        self._chapter_column_drag = None
+        self._chapter_selection_anchor = None
+        self._chapter_single_click = None
+        self.files_tree.bind("<B1-Motion>", self.drag_chapter_column)
+        self.files_tree.bind("<ButtonRelease-1>", self.finish_chapter_column_drag)
         self.chapter_status_menu = tk.Menu(self.files_tree, tearoff=False)
         self.chapter_filter_choice = tk.StringVar(master=self.files_tree, value=self._chapter_filter)
         for column in CHAPTER_COLUMNS:
@@ -161,15 +163,11 @@ class FileManagerMixin:
         self.files_tree.yview_moveto(0)
 
     def set_chapter_filter(self, label):
+        if label not in CHAPTER_STATUS_FILTERS:
+            label = "全部状态"
         self._chapter_filter = label
         self.chapter_filter_choice.set(label)
         self.update_chapter_headings()
-        button_labels = (
-            ("【全选】", "【全不选】", "【反选】") if label == "全部状态"
-            else ("全书全选", "全书清空", "全书反选")
-        )
-        for button, text in zip(self.chapter_selection_buttons, button_labels):
-            button.configure(text=text)
         self.refresh_chapter_view()
         self.files_tree.yview_moveto(0)
 
@@ -309,6 +307,8 @@ class FileManagerMixin:
 
     def _clear_file_list_ui(self, info_text: str):
         """清空文件列表 UI 状态"""
+        self._chapter_selection_anchor = None
+        self._chapter_single_click = None
         self.files_tree.delete(*self.selection_states)
         self.selection_states.clear()
         self._chapter_task_files.clear()
@@ -381,10 +381,11 @@ class FileManagerMixin:
                 self.stop_btn.configure(
                     state=("normal" if is_generating else "disabled")
                 )
-            if hasattr(self, 'resume_cache_btn'):
-                self.resume_cache_btn.configure(
-                    state='normal' if has_txt_dir and not is_generating and not is_importing_epub else 'disabled')
-
+            if hasattr(self, 'correction_folder_btn'):
+                if has_txt_dir and self.correction_audio_folder() is not None:
+                    self.correction_folder_btn.pack(side='left', padx=(8, 0))
+                else:
+                    self.correction_folder_btn.pack_forget()
             if hasattr(self, "import_epub_btn"):
                 self._set_primary_button_state(
                     self.import_epub_btn,
@@ -403,6 +404,7 @@ class FileManagerMixin:
         previous_selection = dict(self.selection_states) if preserve_selection else {}
         task_rows = {}
         if directory != getattr(self, "_loaded_audio_directory", None):
+            self._chapter_selection_anchor = None
             if not self.is_generating and hasattr(self, '_apply_latest_book_voice'):
                 self._apply_latest_book_voice(prompt=False)
             self._chapter_task_files.clear()
@@ -416,6 +418,7 @@ class FileManagerMixin:
         self._home_update_stamp = None
         self._loaded_audio_directory = directory
 
+        self._chapter_single_click = None
         self.files_tree.delete(*self.selection_states)
         self.selection_states.clear()
         self._audio_check_running = False
@@ -562,6 +565,10 @@ class FileManagerMixin:
         if not self.files_tree.exists(iid):
             return
 
+        click = self._chapter_single_click
+        if click and click[0] == iid and not click[2]:
+            # 如果随后的双击撤销勾选，仍应采用这次后台检查的结果。
+            self._chapter_single_click = (iid, is_selected, False, click[3])
         self.selection_states[iid] = resolve_scanned_selection(
             self.selection_states.get(iid, False),
             is_selected,
@@ -651,41 +658,84 @@ class FileManagerMixin:
             self.queue_chapter_view_refresh("status", "progress")
 
     def _on_tree_click(self, event):
-        """选择列切换勾选，状态列可查看失败原因或更新清单。"""
-        row = self.files_tree.identify_row(event.y)
-        col = self.files_tree.identify_column(event.x)
-        region = self.files_tree.identify_region(event.x, event.y)
-
-        if not row or not col:
-            return
-
-        if is_selection_column_hit(region, col):
+        """点击任一单元格切换章节勾选；表头分隔线调整列宽。"""
+        tree = self.files_tree
+        self._chapter_single_click = None
+        col = tree.identify_column(event.x)
+        region = tree.identify_region(event.x, event.y)
+        if region == 'separator' and col:
+            index = int(col[1:])
+            if index < len(tree['columns']):
+                next_col = f'#{index + 1}'
+                self._chapter_column_drag = (col, next_col, event.x,
+                                             tree.column(col, 'width'), tree.column(next_col, 'width'))
+            return 'break'
+        if region in {'tree', 'cell'} and (row := tree.identify_row(event.y)):
+            self._chapter_single_click = (row, self.selection_states[row], row in self._manual_selection_overrides,
+                                          self._chapter_selection_anchor)
+            self._chapter_selection_anchor = row
+            self._focus_chapter_row(row)
             self._toggle_selection(row)
-            return "break"
-
-        if region == 'cell' and col == '#5' and row in getattr(self, 'error_detail', {}):
-            if display_task_status(getattr(self, 'task_statuses', {}).get(row)) == '❌ 生成失败':
-                self.files_tree.selection_set(row)
-                self.show_error_detail(row)
-                return 'break'
-
-        if region == 'cell' and col == '#5' and row in getattr(self, '_home_update_rows', ()):
-            if not self.is_generating and not self.is_importing_epub:
-                self.files_tree.selection_set(row)
-                self.review_pending_audio(source=row)
             return 'break'
 
-        return
+    def _on_tree_shift_click(self, event):
+        """沿当前筛选和排序选中从起点到目标的连续章节。"""
+        tree = self.files_tree
+        self._chapter_single_click = None
+        if tree.identify_region(event.x, event.y) not in {'tree', 'cell'}:
+            return self._on_tree_click(event)
+        row = tree.identify_row(event.y)
+        if not row:
+            return 'break'
+        rows = tree.get_children()
+        if self._chapter_selection_anchor not in rows:
+            self._chapter_selection_anchor = row
+        first, last = sorted((rows.index(self._chapter_selection_anchor), rows.index(row)))
+        for chapter in rows[first:last + 1]:
+            self._set_chapter_checked(chapter, True)
+        self._focus_chapter_row(row)
+        self.update_selection_info()
+        return 'break'
+
+    def _focus_chapter_row(self, row):
+        self.files_tree.focus_set()
+        self.files_tree.focus(row)
+        self.files_tree.selection_set(row)
+
+    def drag_chapter_column(self, event):
+        if self._chapter_column_drag is None:
+            return
+        left, right, start_x, left_width, right_width = self._chapter_column_drag
+        tree = self.files_tree
+        delta = max(tree.column(left, 'minwidth') - left_width,
+                    min(event.x - start_x, right_width - tree.column(right, 'minwidth')))
+        if left_width + delta != tree.column(left, 'width'):
+            tree.column(left, width=left_width + delta)
+            tree.column(right, width=right_width - delta)
+        return 'break'
+
+    def finish_chapter_column_drag(self, event):
+        if self._chapter_column_drag is None:
+            return
+        self.drag_chapter_column(event)
+        self._chapter_column_drag = None
+        return 'break'
 
     def _toggle_selection(self, iid: str):
         """切换单个文件的选择状态"""
         if not self.files_tree.exists(iid):
             return
 
-        self.selection_states[iid] = not self.selection_states.get(iid, False)
-        self._manual_selection_overrides.add(iid)
-        self.files_tree.item(iid, image=(self.checkbox_checked_image if self.selection_states[iid] else self.checkbox_unchecked_image))
+        self._set_chapter_checked(iid, not self.selection_states.get(iid, False))
         self.update_selection_info()
+
+    def _set_chapter_checked(self, iid, checked, *, manual=True):
+        self.selection_states[iid] = checked
+        if manual:
+            self._manual_selection_overrides.add(iid)
+        else:
+            self._manual_selection_overrides.discard(iid)
+        self.files_tree.item(iid, image=self.checkbox_checked_image if checked else self.checkbox_unchecked_image)
 
     def update_selection_info(self):
         """更新选择信息"""
@@ -698,49 +748,52 @@ class FileManagerMixin:
             total_check = getattr(self, "_audio_check_total", total)
             self.files_info_var.set(f"正在检查音频状态 {done}/{total_check} ...")
         else:
-            visible = len(self.files_tree.get_children())
-            suffix = f" · 显示 {visible} 章" if self._chapter_filter != "全部状态" else ""
-            self.files_info_var.set(f"已选择 {selected}/{total} 个文件{suffix}")
+            summary = f"已选 {selected}/{total} 章"
+            if self._chapter_filter != "全部状态":
+                visible = self.files_tree.get_children()
+                hidden_selected = selected - sum(self.selection_states[iid] for iid in visible)
+                summary = f"显示 {len(visible)} 章 · 已选 {selected} 章"
+                if hidden_selected:
+                    summary += f"（含隐藏 {hidden_selected} 章）"
+            self.files_info_var.set(summary)
 
     def select_all_files(self):
-        """全选"""
-        for iid in self.selection_states:
-            self.selection_states[iid] = True
-            self._manual_selection_overrides.add(iid)
-            self.files_tree.item(iid, image=self.checkbox_checked_image)
-        self.update_selection_info()
+        self._select_visible_chapters(True)
 
     def unselect_all_files(self):
-        """全不选"""
-        for iid in self.selection_states:
-            self.selection_states[iid] = False
-            self._manual_selection_overrides.add(iid)
-            self.files_tree.item(iid, image=self.checkbox_unchecked_image)
-        self.update_selection_info()
+        self._select_visible_chapters(False)
 
     def invert_selection(self):
-        """反选"""
-        for iid in self.selection_states:
-            cur = self.selection_states.get(iid, True)
-            self.selection_states[iid] = not cur
-            self._manual_selection_overrides.add(iid)
-            self.files_tree.item(iid, image=(self.checkbox_checked_image if self.selection_states[iid] else self.checkbox_unchecked_image))
+        self._select_visible_chapters()
+
+    def _select_visible_chapters(self, selected=None):
+        """批量操作覆盖当前筛选结果，含滚动区以外的行。"""
+        self._chapter_single_click = None
+        for iid in self.files_tree.get_children():
+            checked = not self.selection_states[iid] if selected is None else selected
+            self._set_chapter_checked(iid, checked)
         self.update_selection_info()
 
     def on_tree_double_click(self, event):
         """双击打开文件预览"""
         region = self.files_tree.identify_region(event.x, event.y)
-        if region != "cell":
+        if region == 'separator':
+            return self._on_tree_click(event)
+        if region not in {'tree', 'cell'}:
             return
 
-        col = self.files_tree.identify_column(event.x)
         row = self.files_tree.identify_row(event.y)
         if not row:
             return
-
-        if col == "#1":
-            path = os.path.join(self.txt_dir.get(), row)
-            self.open_text_preview(path)
+        # Tk 先派发第一次单击，双击打开原文时恢复该次单击前的勾选。
+        click = self._chapter_single_click
+        self._chapter_single_click = None
+        if click and click[0] == row:
+            _, checked, was_manual, self._chapter_selection_anchor = click
+            self._set_chapter_checked(row, checked, manual=was_manual)
+            self.update_selection_info()
+        self.open_text_preview(os.path.join(self.txt_dir.get().strip(), row))
+        return 'break'
 
     def open_text_preview(self, path: str):
         """打开文本预览"""

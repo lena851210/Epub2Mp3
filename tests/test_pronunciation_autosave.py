@@ -7,12 +7,82 @@ from audio_processor import build_output_path, prepare_reading_text
 from pronunciation_check import literal_findings
 from pronunciation_choices import original_choice_rule
 from pronunciation_readings import contextual_pinyin
-from pronunciation_scan_dialog import scan_book_groups
+from pronunciation_scan_dialog import scan_book_groups, sample_review
 from pronunciation_store import PronunciationStore, book_key, resolve_rules, text_hash
 from pronunciation_workflow import audio_targets, chapter_review, location_decisions, origin_for, origin_label, location_term, covering_record
 
 
 class RememberedChoicesTests(unittest.TestCase):
+    def test_nested_original_keeps_full_candidate_when_scope_changes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            text = '她擦着眼泪走了。着眼长远。'
+            for name in ('001.txt', '034.txt'):
+                Path(folder, name).write_text(text)
+            groups = scan_book_groups(folder)
+            short = literal_findings(text, '着眼', '001.txt')[0]
+            phrase = literal_findings(text, '擦着眼泪', '001.txt')[0]
+            local = dict(original_choice_rule(folder, short, []), id='short')
+            full = dict(original_choice_rule(folder, phrase, []), id='full', origin=origin_for(phrase, folder))
+            for scope in ('here', 'book', 'all'):
+                rule = dict(full)
+                if scope != 'here':
+                    rule.pop('occurrence')
+                if scope == 'all':
+                    rule['book'] = ''
+                for rules in ([local, rule], [rule, local]):
+                    with self.subTest(scope=scope, first=rules[0]['id']):
+                        review = sample_review(groups, rules, folder, [], {})
+                        rows = [(item['source'], item['offset'], item['term'], review.decisions[item['review_id']])
+                                for item in review.items if '着' in item['term']]
+                        self.assertEqual(rows[0], ('001.txt', 1, '擦着眼泪', ('原音', '已核准')))
+                        self.assertEqual(rows[1], ('001.txt', text.rindex('着眼'), '着眼', ('原音', '未审核')))
+                        if scope != 'here':
+                            self.assertEqual(rows[2], ('034.txt', 1, '擦着眼泪', ('原音', '遵循记录')))
+                            applicable = resolve_rules(rules, '', folder)
+                            candidate = dict(short, category='词典参考')
+                            self.assertEqual(covering_record(candidate, applicable)['id'], 'full')
+                            self.assertEqual(covering_record(short, applicable)['id'], 'short')
+                        self.assertEqual(prepare_reading_text(text, '', True, resolve_rules(rules, '', folder),
+                                                             source='001.txt'), text)
+
+    def test_reselected_dictionary_word_keeps_offset_and_real_repetitions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            text = '他站着装死，她站着装死，旁人着装整齐。'
+            Path(folder, '001.txt').write_text(text)
+            old = [dict(item, category='词典参考') for item in literal_findings(text, '着装', '001.txt')]
+            selected = [dict(item, category='历史纠音') for item in literal_findings(text, '站着', '001.txt')]
+            shared = dict(original_choice_rule(folder, selected[1], []), id='shared',
+                          origin=origin_for(selected[1], folder))
+            shared.pop('occurrence')
+            for original in (True, False):
+                rule = dict(shared, use_original=original, replacement='站着' if original else '站这')
+                for groups in ([old], [old, selected], [selected, old]):
+                    review = sample_review(groups, [rule], folder, [], {})
+                    self.assertEqual([(item['term'], item['offset']) for item in review.items],
+                                     [('站着', text.index('站着')), ('站着', text.rindex('站着')),
+                                      ('着装', text.rindex('着装'))])
+                    self.assertEqual([review.decisions[item['review_id']][1] for item in review.items],
+                                     ['遵循记录', '已核准', '未审核'])
+                    for item in review.items:
+                        self.assertTrue(item['context'].startswith(item['term'], item['context_offset']))
+                self.assertEqual(old[0]['term'], '着装')
+                literal = literal_findings(text, '着装', '001.txt')
+                self.assertEqual(location_term(literal[0], [rule], folder), '着装')
+
+    def test_dictionary_and_history_merge_only_at_the_same_position(self):
+        with tempfile.TemporaryDirectory() as folder:
+            text = '他揣着手，她揣着手。'
+            Path(folder, '001.txt').write_text(text)
+            short = [dict(item, category='词典参考') for item in literal_findings(text, '着手', '001.txt')]
+            long = [dict(item, category='历史纠音') for item in literal_findings(text, '揣着手', '001.txt')]
+            rule = dict(original_choice_rule(folder, long[0], []), id='book', origin=origin_for(long[0], folder),
+                        use_original=False, replacement='揣这手')
+            rule.pop('occurrence')
+            review = sample_review([short, long], [rule], folder, [], {})
+            self.assertEqual([(it['term'], it['offset']) for it in review.items], [('揣着手', 1), ('揣着手', 6)])
+            self.assertEqual(len(review.states), 4)
+            self.assertEqual([review.decisions[it['review_id']][1] for it in review.items], ['已核准', '遵循记录'])
+
     def test_shared_original_and_shorter_local_original_can_cover_same_phrase(self):
         with tempfile.TemporaryDirectory() as folder:
             text = '我得重重赏你。'
@@ -64,9 +134,10 @@ class RememberedChoicesTests(unittest.TestCase):
             rule = original_choice_rule(folder, items[0], [])
             rule['origin'] = origin_for(items[0], folder)
             rule.pop('occurrence'); rule['book'] = ''
+            store.path.write_text(json.dumps(dict(version=3, rules=[])))
             original_bytes = store.path.read_bytes()
             identity = store.upsert(rule)
-            self.assertEqual(json.loads(store.path.read_text())['version'], 5)
+            self.assertEqual(json.loads(store.path.read_text())['version'], 6)
             self.assertEqual(store.path.with_name('rules.json.v3.bak').read_bytes(), original_bytes)
             rules = PronunciationStore(store.path).load()
             states = location_decisions(items, rules, folder)

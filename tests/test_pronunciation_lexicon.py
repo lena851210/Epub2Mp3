@@ -1,6 +1,6 @@
 import unittest
 from collections import defaultdict
-from pronunciation_check import scan_text
+from pronunciation_check import literal_findings, scan_text
 from pronunciation_lexicon import review_findings, audition_groups
 
 
@@ -13,6 +13,14 @@ def groups_for(text, source='001.txt'):
 
 
 class PronunciationLexiconTests(unittest.TestCase):
+    def test_particle_does_not_start_a_dictionary_word_at_these_boundaries(self):
+        text = '站着装死，揣着手。着装整齐，着手办理。'
+        items = review_findings(text, '001.txt', corrected_phrases=['着装', '着手'])
+        self.assertEqual([(item['offset'], item['term']) for item in items if '着' in item['term']],
+                         [(text.index(term), term) for term in ('站着', '揣着手')] +
+                         [(text.rindex(term), term) for term in ('着装', '着手')])
+        self.assertEqual(len(literal_findings(text, '着装')), 2)
+
     def test_complete_phrases_expand_recall_without_creating_replacements(self):
         text = '他呜咽着，望着参差的树影，模样十分倔强。'
         items = review_findings(text, '001.txt')
@@ -35,6 +43,20 @@ class PronunciationLexiconTests(unittest.TestCase):
         items = review_findings('重重难关。他重重地踹了一脚。她屏住呼吸。')
         self.assertEqual([(item['term'], item['suggested_reading']) for item in items],
                          [('重重', 'chóng chóng'), ('重重', 'zhòng zhòng'), ('屏住', 'bǐng zhù')])
+
+    def test_zhe_boundary_removes_false_matches_but_keeps_real_words_and_search(self):
+        text = '他眯着眼盯着眼前的书。她执着壶添酒。他着眼长远。她对这件事很执着。'
+        found = [(item['term'], item['context']) for item in review_findings(text)
+                 if item['term'] in ('着眼', '执着')]
+        self.assertEqual(found, [('着眼', '他着眼长远。'), ('执着', '她对这件事很执着。')])
+        self.assertEqual(len(literal_findings(text, '着')), 5)
+
+    def test_zhe_before_hand_is_not_the_start_work_verb_in_the_reported_sentence(self):
+        text = '他逼着手，垂着头。她着手整理。有人逼着手下道歉。'
+        findings = review_findings(text)
+        self.assertNotIn('他逼着手，垂着头。', [item['context'] for item in findings if item['term'] == '着手'])
+        self.assertTrue(any(item['term'] == '着手' and item['context'] == '她着手整理。' for item in findings))
+        self.assertEqual(len(literal_findings('他逼着手，垂着头。', '着')), 2)
 
     def test_default_character_cli_findings_are_unchanged(self):
         self.assertTrue(any(item['category'] == '待判断' for item in scan_text('此事还需斟酌。')))
@@ -62,6 +84,16 @@ class PronunciationLexiconTests(unittest.TestCase):
             ('一行', 'yī háng', '文字的行列'): 1,
             ('一行', 'yī háng', '职业'): 2,
         })
+        self.assertTrue(all(len(row['samples']) == 1 for row in rows))
+
+    def test_contextual_samples_put_unclear_usages_first_and_keep_other_positions(self):
+        text = '她经历了重重考验。他撞开重重障碍。她心事重重。他早已心事重重。'
+        from pronunciation_scan_dialog import scan_book_groups
+        groups = scan_book_groups('', texts=[('chapter.txt', text)])
+        rows = audition_groups(groups, {}, contextual_only=True)
+        self.assertEqual(rows[0]['usage'], '需看原句')
+        self.assertEqual(len(rows[0]['samples']), 1)
+        self.assertEqual(len(rows[0]['items']), 2)
 
     def test_samples_spread_over_chapters_but_all_positions_remain_available(self):
         groups = [sum((groups_for(f'{prefix}呜咽着。', source)[0]
