@@ -67,3 +67,6 @@ pronunciation_rules.json.v1.bak
 pronunciation_rules.json.v2.bak
 pronunciation_rules.json.v3.bak
 pronunciation_rules.json.v*.bak
+
+# Local keyword selections (book-specific)
+pronunciation_keywords.json

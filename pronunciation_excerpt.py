@@ -1,4 +1,35 @@
 """试听片段可删减，正文和规则仍绑定原始坐标。"""
+import re
+
+
+_PAUSE = re.compile(r'(?:[，；：。！？…;!?\n]|(?<!\d)[,:]|[,:](?!\d))+[”’」』）]*')
+_SIDE_LIMIT = 24
+
+
+def audition_excerpt(context, start, term):
+    """只缩短试听框。保留目标分句及前后各一小句，长句优先在停顿处截断。"""
+    if not term or start < 0 or not context.startswith(term, start):
+        return context
+    end = start + len(term)
+    breaks = [match.end() for match in _PAUSE.finditer(context)]
+    left = [pos for pos in breaks if pos <= start]
+    right = [pos for pos in breaks if pos > end]
+    lo = left[-2] if len(left) >= 2 else 0
+    hi = right[1] if len(right) >= 2 else len(context)
+    # 先舍去放不下的相邻分句，再处理没有停顿的长段。关键词本身不裁剪。
+    if start - lo > _SIDE_LIMIT:
+        lo = max(left[-1] if left else 0, start - _SIDE_LIMIT)
+    if hi - end > _SIDE_LIMIT:
+        hi = min(right[0] if right else len(context), end + _SIDE_LIMIT)
+    excerpt = context[lo:hi]
+    try:
+        excerpt_span(context, excerpt, start, len(term))
+    except ValueError:
+        # 例如长串重复的词，短片段可能对应多个位置。保留原上下文防止错位。
+        return context
+    return excerpt
+
+
 def excerpt_ranges(original, excerpt, target=None, length=0):
     """先支持删去前后文，定位仍取完整正文；歧义对齐拒绝猜测。"""
     if original == excerpt:

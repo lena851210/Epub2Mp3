@@ -9,10 +9,13 @@ import tkinter as tk
 from tkinter import ttk
 from file_manager import chapter_sort_key
 from pronunciation_review import review_tasks, finding_is_clear
-from pronunciation_store import is_single_hanzi
+from pronunciation_store import is_single_hanzi, compile_rule_matcher, resolve_rules
+from pronunciation_guide import possible_guides, suggested_reading
+from pronunciation_choices import matches_at
 from pronunciation_workflow import iter_location_details
 from pronunciation_lexicon import review_findings, audition_groups
 from pronunciation_memory import review_history, review_settings
+from pronunciation_usage import USAGES
 from ui_dialogs import ReviewChapterDialog
 
 
@@ -32,17 +35,28 @@ def matches_check_view(item, state, view):
     return True
 
 
-def scan_book_groups(directory, cancel=None, texts=None, history=None):
+def scan_book_groups(directory, cancel=None, texts=None, history=None, *, engine='Edge'):
     groups = {}
     history = history or {}
     phrases = [term for (term, usage), (_, corrections) in history.items()
-               if corrections and not usage]
+               if corrections and (not usage or term in USAGES)]
     sources = texts if texts is not None else [(path.name, path.read_text(encoding='utf-8-sig'))
                                               for path in sorted(Path(directory).glob('*.txt')) if not path.is_symlink()]
     for name, text in sources:
         if cancel is not None and cancel.is_set():
             return []
-        for item in review_findings(text, name, cancel, phrases):
+        items = review_findings(text, name, cancel, phrases, keep_positions=True)
+        if engine == 'Edge':
+            from pronunciation_check import _finding, _attach_source
+            guides = [_finding(text, name, match.start(), match.end(), '', '可试读不同的词语划分', '')
+                      for match in possible_guides(text)]
+            if guides:
+                covered = {(it['offset'], it['term']) for it in guides}
+                covered.update((it['offset']+1, it['term'][1:]) for it in guides if it['term'] in ('握着笔', '抱着手'))
+                items = [item for item in items if (item['offset'], item['term']) not in covered]
+                items.extend(_attach_source(text, name, guides))
+                items.sort(key=lambda item: item['offset'])
+        for item in items:
             if (item['category'] == '待判断' and item['term'] != '重重'
                     and history.get((item['term'], '需看原句'), (0, 0))[1]):
                 item['category'] = '历史纠音'
@@ -55,17 +69,50 @@ def scan_book_groups(directory, cancel=None, texts=None, history=None):
                                        offset=item['offset'] + match.start(),
                                        context_offset=item['context_offset'] + match.start(),
                                        review_id=sha256(f"{item['review_id']}:{match.start()}".encode()).hexdigest())
+                        if suggested_reading(item['term'], text, item['offset'], engine):
+                            finding['guide_target'] = (item['offset'], item['term'])
                         groups.setdefault('一行', []).append(finding)
                 else:
+                    phrase = {'一行': '一行人名', '重重': '重重难关'}.get(item['term'])
+                    if phrase and suggested_reading(phrase, text, item['offset'], engine):
+                        item['guide_target'] = (item['offset'], phrase)
                     groups.setdefault(item['term'], []).append(item)
     return sorted(groups.values(), key=lambda items: (-len(items), items[0]['term']))
 
 
-def sample_review(groups, rules, directory, confirmed, history):
+def expand_guide_targets(candidates, rules, directory, confirmed):
+    """自动列表展示完整试读词组，保留原扫描编号、已单独核准的位置和手动选词。"""
+    items = list(candidates)
+    protected = {(it['source'], it['guide_target']) for it in items if 'guide_target' in it
+                 and (it.get('selected_keyword') or it['review_id'] in confirmed)}
+    matcher = compile_rule_matcher(resolve_rules(rules, '', directory))
+    for item in items:
+        target = item.get('guide_target')
+        if not target or (item['source'], target) in protected:
+            yield item
+            continue
+        offset, term = target
+        expanded = dict(item, term=term, offset=offset,
+                        context_offset=item['context_offset'] + offset - item['offset'])
+        # 两个「一行」中若已有一个单独处理，仍逐处显示，不能把另一处也算作已核准。
+        if matches_at(expanded, (), matcher=matcher):
+            yield item
+        else:
+            yield expanded
+
+
+def sample_review(groups, rules, directory, confirmed, history, *, keywords=None):
     candidates = (item for group in groups for item in group)
+    # 始终按原始候选分组。改选关键词只影响该位置的显示与核准，
+    # 不应把它从原组抽走，导致重开后同组的第二句递补上来。
+    if keywords and (keywords.positions or keywords.pending):
+        candidates = map(keywords.restore, candidates)
+    candidates = expand_guide_targets(candidates, rules, directory, confirmed)
     decisions, terms, positions = {}, {}, {}
     for item, decision, record in iter_location_details(candidates, rules, directory, confirmed):
         identity = item['review_id']
+        if item.get('record_only') and decision[1] == '未审核':
+            continue
         decisions[identity] = decision
         terms[identity] = record['term'] if record else item['term']
         key = item['source'], item['source_hash'], item['offset'], item['term']
@@ -81,8 +128,9 @@ def sample_review(groups, rules, directory, confirmed, history):
     return SampleReview(items, decisions, terms, states, samples, history)
 
 
-def prepare_book_review(groups, rules, directory, confirmed, history=None):
-    return review_tasks(groups, rules, directory, confirmed), sample_review(groups, rules, directory, confirmed, history)
+def prepare_book_review(groups, rules, directory, confirmed, history=None, *, keywords=None):
+    return (review_tasks(groups, rules, directory, confirmed),
+            sample_review(groups, rules, directory, confirmed, history, keywords=keywords))
 
 
 class BookCheckPanel:
@@ -95,7 +143,7 @@ class BookCheckPanel:
         self.audition_rows = []
         self.history = {}
         self.chapter_filter = frozenset()
-        self.scoped_audition_rows = None
+        self.sample_session = None
         self.select_first_after_review = False
         self.events = queue.Queue()
         self.job = None
@@ -113,7 +161,7 @@ class BookCheckPanel:
         toolbar = ttk.Frame(parent)
         toolbar.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(8, 10))
         toolbar.columnconfigure(0, weight=1)
-        ttk.Entry(toolbar, textvariable=self.search, width=14).grid(row=0, column=0, sticky='ew')
+        ttk.Label(toolbar, text='读音建议').grid(row=0, column=0, sticky='w')
         self.view = tk.StringVar(value='建议样句')
         ttk.Combobox(toolbar, textvariable=self.view, values=['建议样句', '全部候选', '未审核', '已处理'], state='readonly', width=8).grid(row=0, column=1, padx=(6, 0))
         self.view.trace_add('write', self.filter)
@@ -146,13 +194,17 @@ class BookCheckPanel:
         self.empty_clear_btn = ttk.Button(actions, text='清除搜索', command=lambda: self.search.set(''))
         self.empty_manual_btn = ttk.Button(actions, text='查找原文', command=self.show_manual_search)
         self.status = tk.StringVar()
-        footer = ttk.Frame(parent)
+        self.footer = footer = ttk.Frame(parent)
         footer.grid(row=2, column=0, columnspan=2, sticky='ew', pady=8)
         ttk.Label(footer, textvariable=self.status, wraplength=330).pack(side='left')
         self.find_character_btn = ttk.Button(footer, text='查找原文', command=self.show_manual_search)
-        self.all_positions_btn = ttk.Button(parent, text='本词全部位置', command=self.show_word_positions)
-        self.all_positions_btn.grid(row=3, column=0, sticky='w')
-        self.all_positions_btn.grid_remove()
+        self.status.trace_add('write', self.update_footer)
+
+    def update_footer(self, *_args):
+        if self.status.get() or self.find_character_btn.winfo_manager():
+            self.footer.grid()
+        else:
+            self.footer.grid_remove()
 
     def choose_chapters(self):
         chapters = sorted((path.name for path in Path(self.editor.directory).glob('*.txt')
@@ -169,8 +221,9 @@ class BookCheckPanel:
             return False
         if self.editor.dirty():
             self.editor.reset_form()
+        if self.chapter_filter != frozenset(chapters):
+            self.sample_session = None
         self.chapter_filter = frozenset(chapters)
-        self.scoped_audition_rows = None
         scope = f'已选 {len(chapters)} 章' if chapters else '全部章节'
         self.listing.heading('chapter', text=f'位置 ▾ {scope}')
         if all_candidates:
@@ -197,16 +250,6 @@ class BookCheckPanel:
             if not getattr(preflight, 'running', False):
                 self.scan()
 
-    def show_word_positions(self):
-        if not self.editor.current_items or not self.editor.discard_or_save():
-            return
-        current = self.editor.current_items[self.editor.occurrence_position]
-        self.search.set(self.terms.get(current['review_id'], current['term']))
-        self.view.set('全部候选')
-        if self.listing.exists(current['review_id']):
-            self.listing.selection_set(current['review_id'])
-            self.select()
-
     def set_groups(self, groups):
         fresh_ids = {item['review_id'] for group in groups for item in group}
         current = None
@@ -217,6 +260,7 @@ class BookCheckPanel:
             elif not self.editor.dirty():
                 self.editor.reset_form()
         self.groups, self.scanned, self.failed = groups, True, False
+        self.sample_session = None
         # 章节增减或重新检查后按原文位置保持选中，不能按旧的行号重新定位。
         self.chosen = current
         self.locations = []
@@ -289,7 +333,7 @@ class BookCheckPanel:
         def worker():
             try:
                 history = review_history(rules, *settings, directory=directory)
-                self.events.put((scan_book_groups(directory, history=history), None))
+                self.events.put((scan_book_groups(directory, history=history, engine=settings[0]), None))
             except (OSError, UnicodeError) as error:
                 self.events.put(([], str(error)))
         threading.Thread(target=worker, daemon=True).start()
@@ -336,15 +380,17 @@ class BookCheckPanel:
         existing = self.listing.get_children()
         self.sample_mode = self.view.get() in ('词组抽查', '建议试听', '建议样句')
         if self.sample_mode:
+            top = self.listing.yview()[0]
             if existing:
                 self.listing.delete(*existing)
-            self.filter_samples(query, previous, bool(_args))
+            self.filter_samples(query, previous)
+            if not _args and existing:
+                self.listing.yview_moveto(top)
             self.rebuilding = False
             self.sync_navigation()
             self.parent.after_idle(self.editor.sync_visible_selection)
             return
         self.sample_rows = {}
-        self.all_positions_btn.grid_remove()
         view = self.view.get()
         unreviewed = view in UNREVIEWED_VIEWS
         previous_rows = {item['review_id'] for item in self.locations} if not _args and unreviewed else set()
@@ -383,9 +429,7 @@ class BookCheckPanel:
             self.listing.delete(*removed)
         if tuple(visible) != self.listing.get_children():
             self.listing.set_children('', *visible)
-        summary = f'共 {len(visible)} 处' if visible else ''
-        if visible and view == '全部候选':
-            summary = f'{len(visible)} 处读音参考'
+        summary = f'共 {len(visible)} 处' if visible and view != '全部候选' else ''
         if unreviewed and self.scanned:
             summary = f'待核准 {pending} 处 · 本轮已核准 {approved} 处'
         self.status.set(summary)
@@ -406,51 +450,51 @@ class BookCheckPanel:
             position = next((index for index, item in enumerate(self.locations) if item['review_id'] == current), None)
             if position is not None:
                 # 改筛选后，右侧导航使用新列表；不重载原句或覆盖当前草稿。
+                selected = self.editor.current_items[self.editor.occurrence_position]
                 self.editor.current_items = list(self.locations)
+                if selected.get('selected_keyword') or self.editor.dirty():
+                    self.editor.current_items[position] = selected
                 self.editor.occurrence_position = position
                 self.editor.update_occurrence_controls()
 
-    def filter_samples(self, query, previous, explicit_filter):
-        if self.chapter_filter and self.scoped_audition_rows is None:
-            groups = [[item for item in group if item['source'] in self.chapter_filter] for group in self.groups]
-            self.scoped_audition_rows = audition_groups(groups, self.states, limit=0, contextual_only=True,
-                                                       history=self.history)
-        rows = self.scoped_audition_rows if self.chapter_filter else self.audition_rows
-        visible, held = [], None
-        for row in rows:
-            samples = []
-            keep_current = False
-            for item in row['samples']:
-                identity = item['review_id']
-                current = not explicit_filter and identity == previous
-                if current or query in self.terms[identity].lower():
-                    samples.append(item)
-                    keep_current |= current
-            if not samples:
+    def filter_samples(self, query, previous):
+        # 本轮只选一次样句。核准、修改关键词、返回搜索前的列表均不抽取新位置。
+        if self.sample_session is None and self.scanned and self.states:
+            rows = self.audition_rows
+            if self.chapter_filter:
+                groups = [[item for item in group if item['source'] in self.chapter_filter] for group in self.groups]
+                rows = audition_groups(groups, self.states, limit=0, contextual_only=True, history=self.history)
+            self.sample_session = [(item, row['id']) for row in rows if not row['done'] and not row['remembered']
+                                   for item in row['samples']]
+        self.locations, self.sample_rows = [], {}
+        targets = {identity: it for it in self.review_items if it.get('guide_target')
+                   for identity in (it['review_id'], *it.get('aliases', ()))}
+        for item, group_id in self.sample_session or ():
+            identity = item['review_id']
+            if identity not in self.decisions or query not in self.terms[identity].lower():
                 continue
-            if keep_current:
-                held = (row, samples)
-            if not row['done'] and not row['remembered'] and len(visible) < 30:
-                visible.append((row, samples))
-        # 保存后不跳走；主动重新筛选时再收起已处理样句。
-        if not explicit_filter and not held and previous in self.sample_rows and previous in self.decisions:
-            old = self.sample_rows[previous]
-            held = (dict(old, done=True), [item for item in old['samples'] if item['review_id'] == previous])
-        if held and held not in visible:
-            visible = [held] + visible[:29]
-        self.sample_rows = {item['review_id']: row for row, samples in visible for item in samples}
-        self.locations = [item for _, samples in visible for item in samples]
-        for item in self.locations:
-            self.listing.insert('', 'end', iid=item['review_id'], values=(self.terms[item['review_id']],
-                f"{Path(item['source']).stem} · {item['line']}行", *self.decisions[item['review_id']]))
-        self.status.set(f'共 {len(self.locations)} 条样句' if self.locations else '')
+            if identity in targets:
+                item = dict(targets[identity], review_id=identity)
+            item = self.editor.keywords.restore(item)
+            decision = self.decisions[identity]
+            self.sample_rows[identity] = dict(id=group_id, done=decision[1] != '未审核')
+            self.locations.append(item)
+            self.listing.insert('', 'end', iid=identity, values=(self.terms[identity],
+                f"{Path(item['source']).stem} · {item['line']}行", *decision))
+        total = len(self.locations)
+        self.status.set(f'本轮共 {total} 条样句，可按需试听' if total else '')
         self.chosen = previous if previous in self.sample_rows else None
         if self.chosen:
             self.listing.selection_set(self.chosen)
-            self.all_positions_btn.grid()
-        else:
-            self.all_positions_btn.grid_remove()
+            self.listing.see(self.chosen)
         self.refresh_empty()
+
+    def replace_keyword(self, item):
+        identity = item['review_id']
+        self.terms[identity] = item['term']
+        if self.listing.exists(identity):
+            self.listing.set(identity, 'term', item['term'])
+        self.locations = [item if x['review_id'] == identity else x for x in self.locations]
 
     def has_location(self, item):
         return self.listing.exists(item['review_id'])
@@ -474,10 +518,9 @@ class BookCheckPanel:
         if prepared is None:
             history = review_history(self.editor.rules, *review_settings(self.editor.app), directory=self.editor.directory)
             prepared = prepare_book_review(self.groups, self.editor.rules, self.editor.directory,
-                                           self.editor.confirmed, history)
+                                           self.editor.confirmed, history, keywords=self.editor.keywords)
         self.reviews, review = prepared
         (self.review_items, self.decisions, self.terms, self.states, self.audition_rows, self.history) = review
-        self.scoped_audition_rows = None
         self.sync_editor = sync_editor
         self.filter()
         self.sync_editor = True
@@ -520,8 +563,6 @@ class BookCheckPanel:
         index = next((index for index, item in enumerate(self.locations) if item['review_id'] == target), None)
         if index is not None and self.editor.load_manual_locations(self.locations, index, panel=self):
             self.chosen = target
-            if self.sample_mode:
-                self.all_positions_btn.grid()
             self.show_current()
         elif self.chosen is not None and self.listing.exists(self.chosen):
             self.listing.selection_set(self.chosen)
@@ -534,8 +575,6 @@ class BookCheckPanel:
             self.chosen = identity
             self.listing.selection_set(identity)
             self.listing.see(identity)
-            if self.sample_mode:
-                self.all_positions_btn.grid()
 
     def close(self):
         if self.job is not None:

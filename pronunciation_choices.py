@@ -59,7 +59,8 @@ def original_choice_rule(directory, item, rules, term=None, offset=None, voice='
     if not term or len(term) > 80 or type(offset) is not int or offset < 0 or raw[offset:offset+len(term)] != term:
         raise ValueError('请选择原句中要保留的完整字词。')
     applicable = resolve_rules(rules, '', directory)
-    hits = [(a, b, rule) for a, b, rule in rule_matches(raw, applicable, item['source'], text_hash(raw), coordinates='raw')
+    matches = rule_matches(raw, applicable, item['source'], text_hash(raw), coordinates='raw')
+    hits = [(a, b, rule) for a, b, rule in matches
             if rule['enabled'] and not rule.get('use_original') and a < offset+len(term) and b > offset]
     if reselect:
         # 编辑器会单独检查交叉记录并确认替换，不把旧词组的替换文字拼入新词。
@@ -80,7 +81,11 @@ def original_choice_rule(directory, item, rules, term=None, offset=None, voice='
     existing = next((rule for rule in rules if rule_key(rule) == rule_key(draft)), None)
     if existing:
         draft['id'] = existing['id']
-    draft['alternative'] = alternative or (existing.get('alternative', '') if existing else '')
+    # 再次保留原音或变更范围时，沿用这个位置同一完整词组的备用读法。
+    # 其他位置、内含的短词以及本处没有生效的共享规则都不能提供备用值。
+    previous = next((rule for a, _, rule in matches if a == offset and rule['term'] == term
+                     and rule.get('use_original')), None)
+    draft['alternative'] = alternative or (previous or existing or {}).get('alternative', '')
     return draft
 
 

@@ -11,8 +11,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from main import AudiobookGenerator, CREATE_QWEN_VOICE
+from qwen_segments import MODEL_SEGMENT_LIMIT, split_qwen_text
 from qwen_engine import DESIGN_TEXT, QWEN_AUDIO_LIMITS, QWEN_VOICE, load_voice_references
-from smoke_pronunciation_ui import wait
+from smoke_pronunciation_ui import wait, search_term
 
 
 def main():
@@ -93,15 +94,14 @@ def main():
             assert audio.is_file() and not errors, errors
             subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-i', str(audio), '-f', 'null', '-'], check=True)
             editor = app.open_pronunciation_manager()
-            editor.notebook.select(editor.manual_tab)
-            editor.manual_panel.query.set('天长日久')
-            editor.manual_panel.search_btn.invoke()
-            wait(root, lambda: bool(editor.current_items), '纠音位置未找到')
+            search_term(root, editor, '天长日久')
+            editor.production_preview_btn.invoke()
+            assert editor.production_preview.get()
             with patch.object(app, 'synthesize_selected') as synthesize, \
                  patch('pronunciation_dialog.subprocess.Popen', return_value=player):
                 editor.original_btn.invoke()
                 wait(root, lambda: not editor.busy, '纠音试听未完成')
-                assert synthesize.call_args.args[0] == sample_text
+                assert synthesize.call_args.args[0] == split_qwen_text(sample_text, MODEL_SEGMENT_LIMIT)[:1]
                 assert synthesize.call_args.kwargs['qwen_options'] == app.current_qwen_options()
             editor.close()
             app._qwen_audio_vars[0].set(1.08)

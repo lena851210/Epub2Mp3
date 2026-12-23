@@ -736,7 +736,7 @@ def _process_audio_chunk(
                 raise OSError('缓存目录是链接')
             os.makedirs(candidate, exist_ok=True)
             cache_dir = candidate
-            if len(file_list) == 1:
+            if len(file_list) == 1 and segment_format == 'wav':
                 write_manifest(Path(candidate), file_list[0],
                                hashlib.sha256(text.encode('utf-8')).hexdigest(), resume_identity)
         except OSError as error:
@@ -772,7 +772,7 @@ def _process_audio_chunk(
                 valid = False
             if valid:
                 tempfiles.append(cached)
-                set_file_status(leader, f'继续合成：已复用第 {j}/{total_paras} 段', spinning=True)
+                set_file_status(leader, f'正在复用语音（{j}/{total_paras}）', spinning=True)
                 set_file_progress(leader, j / total_paras * 100.0)
                 continue
 
@@ -849,7 +849,7 @@ def _process_audio_chunk(
                 for name in file_list:
                     set_file_status(name, "导出 MP3...", spinning=(name == leader))
 
-                combined.export(staged_path, format="mp3")
+                combined.export(staged_path, format="mp3").close()
                 dur_str = seconds_to_str(int(round(len(combined) / 1000)))
 
             for tf in disposable:

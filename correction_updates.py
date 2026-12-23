@@ -7,8 +7,9 @@ import threading
 from copy import deepcopy
 from pathlib import Path
 
-from audio_processor import prepare_reading_text
-from chapter_rebuild import fingerprint, read_chapter_source, validate_single_chapter_output, UnsupportedAudioLayout
+from audio_processor import build_output_path, prepare_reading_text
+from chapter_rebuild import (decode_chapter_source, fingerprint, read_chapter_source,
+                             validate_single_chapter_output)
 from pronunciation_store import book_key, resolve_rules, rule_matches, text_hash
 
 
@@ -37,8 +38,19 @@ def _reading_hash(raw, rules, source):
 def _output_state(out_dir, source):
     try:
         return fingerprint(validate_single_chapter_output(Path(out_dir), source)), ''
-    except UnsupportedAudioLayout as error:
+    except (OSError, ValueError) as error:
         return None, str(error)
+
+
+def _chapter_reading(directory, name, rules):
+    try:
+        raw = decode_chapter_source(read_chapter_source(Path(directory) / name))
+        digest = _reading_hash(raw, rules, name)
+        return raw, digest, '' if digest is not None else '局部纠音已失效，请重新定位'
+    except UnicodeError:
+        return None, None, '原文 TXT 编码无法读取'
+    except (OSError, ValueError) as error:
+        return None, None, str(error)
 
 
 def _receipt_matches_file(receipt, out_dir, primary_stamp):
@@ -52,7 +64,27 @@ def _receipt_matches_file(receipt, out_dir, primary_stamp):
             stamp = None if folder.is_symlink() else fingerprint(folder / archive_name)
         except (OSError, ValueError):
             return False
-    return stamp is not None and receipt['file'] == list(stamp)
+    # Finder 标签、权限等也会改变 ctime。核对朗读版本只看设备、文件编号、大小和修改时间。
+    # 覆盖 MP3 前的安全检查仍由 read_planned_chapter 比较完整指纹。
+    return stamp is not None and receipt['file'][:4] == list(stamp[:4])
+
+
+def _check_baseline(item, receipt, out_dir, stamp):
+    """只用与现有文件对应的基准消除提醒。旧音频从首次编辑起跟踪。"""
+    if receipt:
+        item.pop('baseline_file', None)
+        item['baseline'] = receipt['text']
+        verified = _receipt_matches_file(receipt, out_dir, stamp)
+    else:
+        if stamp is not None:
+            item.setdefault('baseline_file', list(stamp[:4]))
+        verified = stamp is not None and item.get('baseline_file') == list(stamp[:4])
+    if verified:
+        item.pop('unverified', None)
+        return item['baseline']
+    if receipt or item.get('baseline_file'):
+        item['unverified'] = True
+    return None
 
 
 def changed_positions(raw, before, after, source):
@@ -125,6 +157,7 @@ class CorrectionUpdateStore:
         if engine not in ('Edge', 'Qwen'):
             raise ValueError('未知的朗读引擎')
         self.pending_key = 'pending_qwen' if engine == 'Qwen' else 'pending'
+        self.engine = engine
         self.path = Path(path)
 
     def _load(self):
@@ -206,6 +239,17 @@ class CorrectionUpdateStore:
         audio, _ = self.correction_audio_status(directory, out_dir, filename)
         return audio
 
+    def verify_archive(self, directory, out_dir, filename, path, stamp):
+        """配套 TXT 只能证明章节名。另存前还要核对上次发布的 MP3。"""
+        with _LOCK:
+            book = self._load()['books'].get(_key(directory, out_dir), {})
+            receipt = book.get('rendered', {}).get(filename, {})
+        archived = receipt if receipt.get('archive') else receipt.get('last_archive', {})
+        if (not isinstance(archived, dict) or archived.get('archive') != path.name
+                or not isinstance(archived.get('file'), list)
+                or archived['file'][:4] != list(stamp[:4])):
+            raise ValueError(f'无法核实「纠音备份」中的 {path.name}，已保留原件。请核对并移走冲突文件后重试。')
+
     def correction_audio_status(self, directory, out_dir, filename):
         """Read the playable correction version and its pending status together."""
         with _LOCK:
@@ -227,72 +271,101 @@ class CorrectionUpdateStore:
         for path in sorted(paths):
             if path.is_symlink() or not path.is_file():
                 continue
-            raw = path.read_text(encoding='utf-8-sig')
-            old, new = _reading_hash(raw, before, path.name), _reading_hash(raw, after, path.name)
-            if old == new:
+            raw, new, error = _chapter_reading(directory, path.name, after)
+            old = _reading_hash(raw, before, path.name) if raw is not None else None
+            if not error and old == new:
                 continue
             stamp, blocked = _output_state(out_dir, path.name)
             if stamp is not None or blocked:
-                changes[path.name] = old, new, changed_positions(raw, before, after, path.name)
+                positions = changed_positions(raw, before, after, path.name) if raw is not None else []
+                changes[path.name] = old, new, positions, error
         with _LOCK:
             data = self._load()
             if not changes:
                 return self.pending(directory, out_dir)
             book = self._book(data, directory, out_dir)
-            for name, (old, new, positions) in changes.items():
+            for name, (old, new, positions, error) in changes.items():
                 current_stamp, blocked = _output_state(out_dir, name)
                 receipt = book['rendered'].get(name)
-                baseline = book[self.pending_key].get(name, {}).get('baseline', old)
-                # 两个引擎共用同一份音频，另一引擎可能已在此期间重新生成。
-                if not blocked and receipt and _receipt_matches_file(receipt, out_dir, current_stamp):
-                    baseline = receipt['text']
-                if new == baseline:
-                    book[self.pending_key].pop(name, None)
+                pending = book[self.pending_key]
+                item = pending.setdefault(name, dict(baseline=old, current=new, changes=[]))
+                baseline = _check_baseline(item, receipt, out_dir, current_stamp)
+                if not blocked and new is not None and new == baseline:
+                    pending.pop(name)
                 else:
-                    details = merge_changes(book[self.pending_key].get(name, {}).get('changes', []), positions)
-                    book[self.pending_key][name] = dict(baseline=baseline, current=new, changes=details, blocked=blocked)
+                    if not error:
+                        item['current'] = new
+                    item['changes'] = merge_changes(item.get('changes', []), positions)
+                    item['blocked'] = error or blocked
             self._save(data)
             return deepcopy(book[self.pending_key])
 
-    def refresh_targets(self, directory, out_dir, rules):
-        """准备更新前重新核对正文；外部修改 TXT 后不沿用旧的目标摘要。"""
-        snapshot = self.pending(directory, out_dir)
-        applicable = resolve_rules(rules, '', directory)
+    def refresh_targets(self, directory, out_dir, rules, *, discover=True):
+        """打开书籍时补查当前引擎的生成记录。窗口内仅复核已排队章节。"""
+        key = _key(directory, out_dir)
+        with _LOCK:
+            book = self._load()['books'].get(key, {})
+            snapshot = book.get(self.pending_key, {})
+            rendered = book.get('rendered', {})
+        names = set(snapshot)
+        if discover:
+            for name, receipt in rendered.items():
+                profile = receipt.get('voice_profile')
+                engine = profile[0] if isinstance(profile, list) and profile else receipt.get('engine')
+                if engine == self.engine:
+                    names.add(name)
+        if not names:
+            return {}
+        applicable = resolve_rules(rules() if callable(rules) else rules, '', directory)
         checked = {}
-        for name in snapshot:
-            try:
-                raw = read_chapter_source(Path(directory) / name).decode('utf-8-sig')
-                digest = _reading_hash(raw, applicable, name)
-                checked[name] = (digest, '' if digest is not None else '局部纠音已失效，请重新定位')
-            except UnicodeError:
-                checked[name] = (None, '原文 TXT 编码无法读取')
-            except ValueError as error:
-                checked[name] = (None, str(error))
+        for name in sorted(names):
+            receipt = rendered.get(name)
+            if name not in snapshot:
+                # 没有可靠的成品依据时，不因切书推测旧音频需重做。
+                try:
+                    stamp = fingerprint(build_output_path(out_dir, [name], 1))
+                except (OSError, ValueError):
+                    continue
+                if not stamp or not _receipt_matches_file(receipt, out_dir, stamp):
+                    continue
+            _, digest, error = _chapter_reading(directory, name, applicable)
+            if name not in snapshot and digest == receipt['text']:
+                continue
+            checked[name] = digest, error
         with _LOCK:
             data = self._load()
-            book = data['books'].get(_key(directory, out_dir))
+            book = data['books'].get(key)
             if not book:
                 return {}
+            pending = book[self.pending_key]
+            dirty = False
             for name, (digest, source_error) in checked.items():
-                if book[self.pending_key].get(name) == snapshot[name]:
-                    if source_error:
-                        book[self.pending_key][name]['blocked'] = source_error
+                item = pending.get(name)
+                receipt = book['rendered'].get(name)
+                # 后台读正文时可能刚保存了另一条纠音，或该章已生成完毕。
+                if item != snapshot.get(name) or receipt != rendered.get(name):
+                    continue
+                stamp, blocked = _output_state(out_dir, name)
+                if item is None:
+                    if not _receipt_matches_file(receipt, out_dir, stamp):
                         continue
-                    receipt = book['rendered'].get(name)
-                    try:
-                        stamp, blocked = _output_state(out_dir, name)
-                    except (OSError, ValueError) as error:
-                        stamp, blocked = None, str(error)
-                    if (not blocked and receipt and receipt['text'] == digest
-                            and _receipt_matches_file(receipt, out_dir, stamp)):
-                        book[self.pending_key].pop(name)
-                    else:
-                        book[self.pending_key][name]['current'] = digest
-                        book[self.pending_key][name]['blocked'] = blocked
-            self._save(data)
-            return deepcopy(book[self.pending_key])
+                    item = dict(baseline=receipt['text'], current=digest, changes=[])
+                baseline = _check_baseline(item, receipt, out_dir, stamp)
+                if not source_error and not blocked and digest is not None and baseline == digest:
+                    pending.pop(name, None)
+                else:
+                    if not source_error and digest != item['current']:
+                        # 读不到原文时保留上次有效摘要和明细，恢复后再比较。
+                        item.update(current=digest, changes=[])
+                    item['blocked'] = source_error or blocked
+                    pending[name] = item
+                dirty |= pending.get(name) != snapshot.get(name)
+            if dirty:
+                self._save(data)
+            return deepcopy(pending)
 
-    def generated(self, directory, out_dir, filename, prepared_text, *, voice_profile=None, archive=None):
+    def generated(self, directory, out_dir, filename, prepared_text, *, voice_profile=None, archive=None,
+                  raw=None, rendered_rules=None, dictionary=None):
         """只在完整 MP3 成功发布后调用；旧任务不能清除后来的纠音变动。"""
         if not _chapter(filename):
             raise ValueError('生成记录的章节名无效。')
@@ -309,12 +382,36 @@ class CorrectionUpdateStore:
         with _LOCK:
             data = self._load()
             book = self._book(data, directory, out_dir)
-            book['rendered'][filename] = dict(text=digest, file=list(stamp))
+            previous = book['rendered'].get(filename, {})
+            receipt = dict(text=digest, file=list(stamp), engine=self.engine)
+            book['rendered'][filename] = receipt
             if archive is not None:
-                book['rendered'][filename]['archive'] = output.name
+                receipt['archive'] = output.name
+            elif previous.get('archive'):
+                # 覆盖主目录不会删除纠音版。下次另存仍需能核实那一份文件。
+                receipt['last_archive'] = dict(archive=previous['archive'], file=previous['file'])
+            elif previous.get('last_archive'):
+                receipt['last_archive'] = previous['last_archive']
             if voice_profile is not None:
                 book['rendered'][filename]['voice_profile'] = voice_profile
-            pending = book[self.pending_key].get(filename)
-            if pending and pending['current'] == digest:
-                book[self.pending_key].pop(filename)
+            pending = book[self.pending_key]
+            if raw is not None and rendered_rules is not None and dictionary is not None:
+                # 在同一把锁内读取已落盘词库、写入生成凭据和差异。首次生成时，
+                # 编辑发生在 MP3 出现之前，后台的改动扫描可能根本看不到这一章。
+                latest = resolve_rules(dictionary.load(), '', directory)
+                current = _reading_hash(raw, latest, filename)
+                if current == digest:
+                    pending.pop(filename, None)
+                else:
+                    pending[filename] = dict(
+                        baseline=digest, current=current,
+                        changes=changed_positions(raw, rendered_rules, latest, filename),
+                        blocked='局部纠音已失效，请重新定位' if current is None else '')
+            elif filename in pending:
+                if pending[filename]['current'] == digest:
+                    pending.pop(filename)
+                else:
+                    pending[filename]['baseline'] = digest
+                    pending[filename].pop('baseline_file', None)
+                    pending[filename].pop('unverified', None)
             self._save(data)

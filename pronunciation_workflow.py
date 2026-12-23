@@ -3,7 +3,8 @@ from pathlib import Path
 from pypinyin import pinyin_dict
 from pronunciation_choices import matches_at
 from pronunciation_store import book_key, compile_rule_matcher, resolve_rules, rule_matches, text_hash
-from pronunciation_memory import CONTEXT_WORDS
+from pronunciation_memory import usage_key
+from pronunciation_merge import merged_origins
 
 
 def origin_for(item, directory, offset=None):
@@ -36,7 +37,7 @@ def location_details(items, rules, directory, confirmed=()):
 
 def located_candidate(item, matches):
     """按实际记录定位自动候选，保留扫描编号以便在原列表中刷新。"""
-    if not matches or item.get('category') == '手动定位':
+    if not matches or item.get('selected_keyword') or item.get('category') == '手动定位':
         return item
     start = item['context_offset']
     end = start + len(item['term'])
@@ -63,21 +64,27 @@ def iter_location_details(items, rules, directory, confirmed):
     applicable = resolve_rules(rules, '', directory)
     matcher = compile_rule_matcher(applicable)
     book = book_key(directory)
+    prior_origins = merged_origins(rules, book)
+    prior_origins.update((r['id'], p['source'], p['raw_hash'], p['raw_offset'])
+                         for r in applicable for p in r.get('confirmed_positions', ()))
     for item in items:
         matches = [(a, b, rule) for a, b, rule in matches_at(item, applicable, matcher=matcher) if rule['enabled']]
         item = located_candidate(item, matches)
         start, end = item['context_offset'], item['context_offset'] + len(item['term'])
         covered = all(any(a <= index < b for a, b, _ in matches) for index in range(start, end))
         corrected = any(not rule.get('use_original') for _, _, rule in matches)
-        reviewed_spans = [(a, b) for a, b, rule in matches if rule.get('occurrence') or (
+        reviewed_spans = [(a, b) for a, b, rule in matches if rule.get('occurrence') or
+            (rule['id'], item['source'], item.get('source_hash'), item['offset'] - start + a) in prior_origins or (
             rule.get('origin', {}).get('book') == book
             and rule['origin']['source'] == item['source']
             and rule['origin']['raw_hash'] == item['source_hash']
             and rule['origin']['raw_offset'] == item['offset'] - start + a)]
         explicit = all(any(a <= index < b for a, b in reviewed_spans) for index in range(start, end))
         status = ('已核准' if explicit else '遵循记录') if covered else (
-            '已核准' if item['review_id'] in confirmed and not matches else '未审核')
+            '已核准' if item['review_id'] in confirmed and not matches and not item.get('selected_keyword') else '未审核')
         record = covering_match(item, matches)
+        if item.get('selected_keyword') and record and record['term'] != item['term']:
+            record = None
         yield item, ('纠音' if corrected else '原音', status), record
 
 
@@ -106,8 +113,7 @@ def location_term(item, rules, directory):
 def chapter_review(groups, source, rules, directory, confirmed=(), extra=(), scanned=False, source_hash=None):
     """按当前章所有语境候选计算，不以最多三句的样本代替整章。"""
     candidates = [item for group in groups for item in group
-             if item['source'] == source and item['term'] in CONTEXT_WORDS
-             and item['category'] != '词典参考']
+             if item['source'] == source and item['category'] != '词典参考' and usage_key(item)]
     candidates.extend(item for item in extra if item['source'] == source)
     items = {(item['source'], item['offset'], item['term']): item for item in candidates}
     positions = {(item['offset'], item['term']): status for item, (_, status), _ in
@@ -118,7 +124,8 @@ def chapter_review(groups, source, rules, directory, confirmed=(), extra=(), sca
 
 
 def pending_audio_targets(pending):
-    return [dict(source=name, changes=item.get('changes', []), blocked=item.get('blocked', ''), pending_update=True)
+    return [dict(source=name, changes=item.get('changes', []), blocked=item.get('blocked', ''),
+                 unverified=item.get('unverified', False), pending_update=True)
             for name, item in pending.items()]
 
 

@@ -6,35 +6,14 @@ from pypinyin import phrases_dict, pinyin_dict
 from pypinyin.contrib.tone_convert import to_normal
 from pronunciation_boundaries import crosses_known_word
 from pronunciation_memory import CONTEXT_WORDS, usage_key
+from pronunciation_usage import crosses_usage_boundary
+from pronunciation_zhe import CHESS_READINGS, attire_usage, crosses_zhe_boundary, particle_phrase
 
 _END = ''
 # 常用虚词及连读变调不适合按单字本调差异召回。
 _GRAMMATICAL = set('一不的地得了么吗吧啊呢子个为')
 # 同一短词有多种常见语境，交给现有语境规则或用户选句处理。
 _MEANINGFUL_TONES = set('好恶强重数中干差薄供')
-_LOOK_VERBS = frozenset('盯望看瞧瞅瞥')
-_EYE_ACTIONS = frozenset('眯睁闭眨')
-
-
-def _particle_phrase(text, start, end):
-    """上下文明确时，把词典误收的“着”归回前面的动作。"""
-    if start and text[start-1:end+1] == '站着装死':
-        return start-1, end-1, 'zhàn zhe'
-    if start and text[start-1:end] == '揣着手':
-        return start-1, end, 'chuāi zhe shǒu'
-
-
-def _crosses_zhe_boundary(text, start, end):
-    """仅过滤词典候选里的明显跨词匹配，避免把助词“着”当成另一个词。"""
-    word = text[start:end]
-    if _particle_phrase(text, start, end):
-        return True
-    if word == '着手' and start > 0 and text[start-1] == '逼':
-        return end == len(text) or text[end] in '，。；！？、,.!?;\n'
-    if word == '着眼' and start > 0:
-        previous = text[start-1]
-        return previous in _EYE_ACTIONS or (previous in _LOOK_VERBS and text.startswith('前', end))
-    return word == '执着' and text.startswith(('壶', '酒壶', '茶壶'), end)
 
 
 @lru_cache(maxsize=1)
@@ -57,10 +36,15 @@ def phrase_trie():
         for char in word:
             node = node.setdefault(char, {})
         node[_END] = reading
+    for word, reading in CHESS_READINGS.items():
+        node = trie
+        for char in word:
+            node = node.setdefault(char, {})
+        node[_END] = reading
     return trie
 
 
-def lexicon_findings(text, source='', occupied=(), cancel=None):
+def lexicon_findings(text, source='', occupied=(), cancel=None, *, keep_positions=False):
     from pronunciation_check import _finding, _attach_source
     trie = phrase_trie()
     blocked = set(occupied)
@@ -78,26 +62,48 @@ def lexicon_findings(text, source='', occupied=(), cancel=None):
             start += 1
             continue
         end, reading = longest
-        adjusted = _particle_phrase(text, start, end)
+        if crosses_known_word(text, start, end):
+            start += 1
+            continue
+        word = text[start:end]
+        if word == '穿着' and attire_usage(text, start):
+            reading = 'chuān zhuó'
+        adjusted = particle_phrase(text, start, end)
         if adjusted:
             start, end, reading = adjusted
-        if crosses_known_word(text, start, end) or (reading and _crosses_zhe_boundary(text, start, end)):
+        elif (('着' in word and crosses_zhe_boundary(text, start, end))
+              or crosses_usage_boundary(word, text, start)):
+            if keep_positions and reading and not any(i in blocked for i in range(start, end)):
+                # 保留旧版定位编号，供已有核准记录重新定位。无记录时不显示、不抽样。
+                anchor = _finding(text, source, start, end, '', '', '')
+                anchor.update(category='词典参考', record_only=True)
+                findings.append(anchor)
             start += 1
             continue
         if reading and not any(index in blocked for index in range(start, end)):
             finding = _finding(text, source, start, end, reading, '本地词典的词组读音；需结合原句试听核对', '')
             finding['category'] = '词典参考'
-            finding['reference'] = '原句中的动作搭配' if adjusted else 'pypinyin 0.55.0 本地词组数据'
+            if word == '穿着':
+                finding.update(category='词组建议', reason='衣着打扮', reference='原句中的衣着用法')
+            elif adjusted or word in CHESS_READINGS:
+                finding['reference'] = '本地搭配规则'
+            else:
+                finding['reference'] = 'pypinyin 0.55.0 本地词组数据'
             findings.append(finding)
         start = end
     return _attach_source(text, source, findings)
 
 
-def review_findings(text, source='', cancel=None, corrected_phrases=()):
+def review_findings(text, source='', cancel=None, corrected_phrases=(), *, keep_positions=False):
     from pronunciation_check import scan_text, literal_findings
     known = scan_text(text, source, include_characters=False)
+    for item in known:
+        if crosses_usage_boundary(item['term'], text, item['offset']):
+            item['record_only'] = True
+    if not keep_positions:
+        known = [item for item in known if not item.get('record_only')]
     occupied = {index for item in known for index in range(item['offset'], item['offset']+len(item['term']))}
-    extra = lexicon_findings(text, source, occupied, cancel)
+    extra = lexicon_findings(text, source, occupied, cancel, keep_positions=keep_positions)
     findings = known + extra
     if corrected_phrases:
         existing = {(item['offset'], item['term']) for item in findings}
@@ -110,7 +116,7 @@ def review_findings(text, source='', cancel=None, corrected_phrases=()):
                 start = item['offset']
                 end = start + len(term)
                 if ((start, term) in existing or crosses_known_word(text, start, end)
-                        or _crosses_zhe_boundary(text, start, end)):
+                        or crosses_usage_boundary(term, text, start) or crosses_zhe_boundary(text, start, end)):
                     continue
                 item.update(category='历史纠音', reason='曾在当前引擎纠正过这个搭配')
                 findings.append(item)
@@ -149,18 +155,20 @@ def audition_groups(groups, states, limit=30, memories=(), voice='', contextual_
         # 曾经纠正过完整搭配时，不再为其中的短词重复抽样。
         for group in groups:
             for item in group:
-                if history.get((item['term'], usage_key(item)), (0, 0))[1]:
+                if not item.get('record_only') and history.get((item['term'], usage_key(item)), (0, 0))[1]:
                     length = len(item['term'])
                     for i in range(length):
                         pos = item['source'], item['offset'] + i
                         covered[pos] = max(covered.get(pos, (0, 0)), (length - i, length))
     for group in groups:
         for item in group:
+            if item.get('record_only'):
+                continue
             term, reading = item['term'], item['suggested_reading']
             if contextual_only:
                 usage = usage_key(item)
                 risk = history.get((term, usage), (0, 0))[1]
-                if not risk and (term not in CONTEXT_WORDS or item['category'] in ('词典参考', '历史纠音')):
+                if not risk and (not usage or item['category'] in ('词典参考', '历史纠音')):
                     continue
                 remaining, length = covered.get((item['source'], item['offset']), (0, 0))
                 if length > len(term) and remaining >= len(term):
@@ -176,8 +184,7 @@ def audition_groups(groups, states, limit=30, memories=(), voice='', contextual_
         sample_limit = 1 if contextual_only else 3
         if contextual_only:
             originals, corrections = history.get((key[0], key[2]), (0, 0))
-            if corrections:
-                items.sort(key=lambda item: states.get(item['review_id'], '未核对') != '未核对')
+        # 用正文顺序固定代表句，核准后不再为同一用法递补其他句子。
         ordered = representative_items(items, count=sample_limit)
         count = min(sample_limit, len({item['context'] for item in items}))
         samples = []

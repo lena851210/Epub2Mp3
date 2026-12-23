@@ -9,7 +9,6 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from main import AudiobookGenerator
-from pronunciation_choices import location_states
 from ui_dialogs import PronunciationPreflightDialog
 from smoke_pronunciation_ui import wait, visible
 
@@ -52,33 +51,28 @@ def main():
             editor = app.pronunciation_dialog
             panel = editor.check_panel
             assert panel.scanned and panel.sample_mode
-            row = next(row for row in panel.sample_rows.values() if row['term'] == '重重')
-            assert len(row['items']) == 5 and len(row['samples']) == 3
-            assert all(len(item['context']) <= 72 for item in row['samples'])
-            assert len({item['source'] for item in row['samples']}) == 3
-            panel.listing.selection_set(row['id'])
+            rows = panel.listing.get_children()
+            assert len(rows) == 1 and panel.listing.set(rows[0], 'term') == '重重', rows
+            panel.listing.selection_set(rows[0])
             panel.select()
-            assert '抽查第 1 句，共 3 句' == editor.occurrence_counter.get()
-            for index in range(3):
-                original = editor.fields['sample'].get()
-                editor.activate_version_tab(0)
-                assert editor.fields['sample'].get() == original
-                assert editor.occurrence_position == index
-                if index < 2:
-                    editor.move_occurrence(1)
+            assert len(editor.current_items) == 1 and len(panel.locations[0]['context']) <= 72
+            original = editor.fields['sample'].get()
+            editor.activate_version_tab(0)
+            assert editor.fields['sample'].get() == original and not editor.store.load()
+            assert editor.commit_current()
+            assert panel.listing.get_children() == rows and panel.listing.set(rows[0], 'status') == '已核准'
             assert not app.pronunciation_preflight.pending()
-            states = location_states(row['items'], editor.store.load(), str(book), editor.confirmed)
-            assert sum(state == '未核对' for state in states.values()) == 2
-            assert editor.tree.get_children() == ()  # 原文核对未混入纠音词库。
-            panel.all_positions_btn.invoke()
-            assert not panel.sample_mode and len(editor.current_items) == 5
-            assert panel.listing.selection() == (editor.current_items[editor.occurrence_position]['review_id'],)
-            root.update_idletasks()
+            assert len(editor.tree.get_children()) == 1
+            wait(root, lambda: editor._counted_term == '重重', '同词位置统计未完成')
+            editor.show_book_matches()
+            wait(root, lambda: editor.manual_panel.job is None and len(editor.current_items) == 5, '未能展开全部位置')
+            listing = editor.manual_panel.listing
+            states = [listing.set(row, 'status') for row in listing.get_children()]
+            assert states.count('未审核') == 4 and states.count('已核准') == 1, states
             editor.window.geometry('980x620')
             root.update_idletasks()
-            for button in (editor.original_btn, editor.version_tabs, panel.all_positions_btn):
-                if button is not panel.all_positions_btn:  # 逐处视图已收起此按钮。
-                    visible(editor, button)
+            for button in (editor.original_btn, editor.version_tabs):
+                visible(editor, button)
             assert dict(app.selection_states) == selected
             assert editor.close()
             # 连续切书时旧扫描结果不得覆盖新目录。
@@ -114,7 +108,7 @@ def main():
             if hasattr(app, 'correction_update_executor'):
                 app.correction_update_executor.shutdown(wait=True)
             root.destroy()
-            print('PASS: 自动本地预检、生成前先试听、按词组抽查三章样句、保留当前句、未听位置不误标、全词定位、切书丢弃旧结果及直接生成；无真实 TTS。')
+            print('PASS: 自动本地预检、生成前先试听、同一用法固定样句、保留当前句、未听位置不误标、全词定位、切书丢弃旧结果及直接生成；无真实 TTS。')
 
 
 if __name__ == '__main__':

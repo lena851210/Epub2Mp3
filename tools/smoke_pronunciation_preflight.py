@@ -13,7 +13,7 @@ from pydub.generators import Sine
 from main import AudiobookGenerator
 from chapter_rebuild import RebuildChaptersDialog
 from pronunciation_store import PronunciationStore
-from smoke_pronunciation_ui import wait, visible
+from smoke_pronunciation_ui import wait, visible, search_term
 
 
 def main():
@@ -63,18 +63,10 @@ def main():
             editor = app.pronunciation_dialog
             assert editor.notebook.select() == str(editor.check_tab)
             assert not editor.has_existing_audio and not editor.check_panel.running
-            assert '首次生成' in editor.audio_update_text.get()
             root.update_idletasks()
             visible(editor, editor.audio_update_btn)
-            assert editor.audio_update_btn.cget('text') == '返回生成 MP3'
-            editor.check_panel.scan_btn.invoke()
-            wait(root, lambda: editor.current_items and not editor.check_panel.running, '生成前检查未完成')
-            panel = editor.check_panel
-            assert [item['term'] for item in panel.locations] == ['一行']
-            panel.view.set('全部候选')
-            item = next(item for item in panel.locations if item['term'] == '屏住')
-            panel.listing.selection_set(item['review_id'])
-            panel.select()
+            assert editor.audio_update_btn.cget('text') == '生成音频…'
+            search_term(root, editor, '屏住')
             editor.activate_version_tab(1)
             editor.fields['replacement'].set('丙住')
             with patch('pronunciation_dialog.subprocess.Popen', return_value=Mock(poll=Mock(return_value=0), returncode=0)):
@@ -84,22 +76,19 @@ def main():
                 editor.candidate_btn.invoke()
                 wait(root, lambda: not editor.busy, '生成前修正试听未结束')
                 assert '丙住' in spoken[-1] and settings[-1] == settings[-2]
-            editor.save_btn.invoke()
-            assert editor.state.get() == '当前采用纠音' and not editor.pending_chapters
-            editor.check_panel.view.set('全部疑点')
-            panel = editor.check_panel
-            item = next(item for item in panel.locations if item['term'] == '一行')
-            panel.listing.selection_set(item['review_id'])
-            panel.select()
+            assert not editor.store.load()
+            search_term(root, editor, '一行')
+            assert len(editor.store.load()) == 1 and not editor.pending_chapters
             editor.activate_version_tab(0)
-            assert editor.state.get() == '当前采用原音 · 已确认'
+            assert editor.commit_current()
             editor.show_library()
             ids = editor.tree.get_children()
             assert editor.library_window.title() == '纠音记录'
-            assert len(ids) == 1 and editor.tree.set(ids[0], 'replacement').startswith('丙住 · ')
+            assert len(ids) == 2
             editor.library_window.withdraw()
-            assert len(PronunciationStore(editor.store.path).load()) == 2  # 核对仍持久化，但不列入纠音词库。
-            editor.audio_update_btn.invoke()
+            records = PronunciationStore(editor.store.path).load()
+            assert len(records) == 2 and any(r.get('use_original') for r in records)
+            assert editor.close()
             assert not editor.window.winfo_exists() and dict(app.selection_states) == original_selection
             assert not audio.exists() or not list(audio.glob('*.mp3'))
             spoken.clear()
@@ -117,22 +106,15 @@ def main():
             editor = app.pronunciation_dialog
             assert editor.has_existing_audio and editor.notebook.select() == str(editor.check_tab)
             assert editor.tree.get_children() == ids
-            panel = editor.check_panel
-            panel.view.set('已处理')
-            original = next(value for value in panel.locations if value['term'] == '一行')
-            panel.listing.selection_set(original['review_id'])
-            panel.select()
-            assert editor.state.get() == '当前采用原音 · 已确认'
-            editor.notebook.select(editor.manual_tab)
-            editor.manual_panel.query.set('林悦')
-            editor.manual_panel.search_btn.invoke()
-            wait(root, lambda: editor.current_items and editor.current_items[0]['term'] == '林悦', '人名定位失败')
+            search_term(root, editor, '一行')
+            assert editor.manual_panel.listing.set('0', 'status') == '已核准'
+            search_term(root, editor, '林悦')
             editor.activate_version_tab(1)
             editor.fields['replacement'].set('林月')
-            editor.save_btn.invoke()
+            assert editor.commit_current()
             wait(root, lambda: not editor._update_jobs, '待更新章节统计未结束')
             assert not editor.updates_error and set(editor.pending_chapters) == {'002 第二章.txt'}
-            assert '1 章 MP3 待更新' in editor.audio_update_text.get()
+            assert '1 章音频待更新' in editor.audio_update_text.get()
             assert all((audio/name).read_bytes() == data for name, data in old.items())
             active_fixture[0] = repaired
             class Approve(RebuildChaptersDialog):
@@ -140,20 +122,63 @@ def main():
                     value = super().body(master)
                     self.after(80, self.ok)
                     return value
-            with patch('chapter_rebuild.RebuildChaptersDialog', Approve):
+            with patch('chapter_rebuild.RebuildChaptersDialog', Approve), patch('chapter_rebuild.ask_existing_audio', return_value='overwrite'):
                 editor.audio_update_btn.invoke()
             wait(root, lambda: not app.is_generating, '修正章节更新未结束', seconds=25)
             assert any('林月' in text for text in spoken)
             assert (audio/'002 第二章.mp3').read_bytes() != old['002 第二章.mp3']
             assert all((audio/name).read_bytes() == old[name] for name in ('001 第一章.mp3', '003 第三章.mp3'))
-            assert (app.task_rebuild_plan.backup_dir/'002 第二章.mp3').read_bytes() == old['002 第二章.mp3']
+            assert not (app.task_rebuild_plan.backup_dir/'002 第二章.mp3').exists()
+            report = app.task_rebuild_plan.backup_dir/'002 第二章_纠音记录.txt'
+            assert '林悦 → 林月' in report.read_text() and '音频位置：主音频目录' in report.read_text()
             assert all((book/name).read_text() == text for name, text in texts.items())
             assert not errors, errors
             if editor.window.winfo_exists():
                 editor.close()
+            # 在另一本书保存全局读法，再切回这本已生成的书。
+            other = base/'other_txt'
+            other.mkdir()
+            (other/'001 测试.txt').write_text('天气晴朗。')
+            def switch_book(path):
+                app.txt_dir.set(str(path))
+                app.load_file_list(str(path))
+                wait(root, lambda: not app._audio_check_running and not app.pronunciation_preflight.running,
+                     '切书后检查未结束')
+            switch_book(other)
+            editor = app.open_pronunciation_manager()
+            search_term(root, editor, '天气晴朗')
+            editor.activate_version_tab(1)
+            editor.fields['replacement'].set('天气晴郎')
+            editor.scope_radios[2].invoke()
+            assert editor.close()
+            assert not app.audio_update_store.pending(book, audio)
+            switch_book(book)
+            chapter = '003 第三章.txt'
+            assert app._home_update_rows == {chapter}, app._home_update_rows
+            target = audio/'003 第三章.mp3'
+            repaired.replace(target)
+            # 换入外部音频后撤销全局读法，不能默认勾选这章。
+            before = app.pronunciation_store.load()
+            rule = next(r for r in before if r['term'] == '天气晴朗')
+            app.pronunciation_store.delete(rule['id'])
+            app.audio_update_store.record_change(book, audio, before, app.pronunciation_store.load())
+            inspected = []
+            class InspectReplacement(RebuildChaptersDialog):
+                def buttonbox(self):
+                    super().buttonbox()
+                    inspected.append((self.table.set(chapter, 'action'), self.detail_label.get(), set(self.selected)))
+                    self.flip(chapter)
+                    inspected.append(set(self.selected))
+                    self.after(60, self.cancel)
+            with patch('chapter_rebuild.RebuildChaptersDialog', InspectReplacement):
+                app.review_pending_audio(source=chapter)
+            assert inspected[0][0] == '需核对音频' and '无法确认' in inspected[0][1], inspected
+            assert not inspected[0][2] and inspected[1] == {chapter}
+            assert target.read_bytes() != old[target.name] and not app.is_generating
+            assert not errors, errors
             app.correction_update_executor.shutdown(wait=True)
             root.destroy()
-            print('PASS: 临时 TXT → 检查重点疑点 → 对照试听 → 保存纠音／原文核对分离 → 返回首次生成 → 重开搜索人名 → 只更新对应章节并备份；无网络请求。')
+            print('PASS: 临时 TXT → 检查重点疑点 → 对照试听 → 离开时保存纠音和原音 → 返回首次生成 → 重开搜索人名 → 只覆盖对应章节、跨书补查及外部文件保护；无网络请求。')
 
 
 if __name__ == '__main__':

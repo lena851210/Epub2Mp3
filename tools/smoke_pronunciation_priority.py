@@ -14,7 +14,7 @@ from audio_processor import prepare_reading_text
 from pronunciation_store import resolve_rules
 from ui_dialogs import DeleteRuleDialog
 from pydub.generators import Sine
-from smoke_pronunciation_ui import wait, visible
+from smoke_pronunciation_ui import wait, visible, search_term
 
 
 def main():
@@ -45,10 +45,11 @@ def main():
             app.open_pronunciation_manager()
             editor = app.pronunciation_dialog
             panel = editor.check_panel
-            assert {row['term'] for row in panel.sample_rows.values()} == {'重重', '一行'}
+            assert {panel.listing.set(row, 'term') for row in panel.listing.get_children()} >= {'重重', '一行'}
             panel.search.set('重重')
-            row = next(row for row in panel.sample_rows.values() if row['reading'] == 'chóng chóng')
-            panel.listing.selection_set(row['id']); panel.select()
+            identity = next(item['review_id'] for item in panel.locations if '考验' in item['context'])
+            panel.listing.selection_set(identity)
+            panel.select()
             root.update_idletasks()
             assert not editor.setup_frame.winfo_ismapped()
             assert not editor.candidate_btn.winfo_ismapped()
@@ -59,18 +60,15 @@ def main():
                 root.after(55000, root.quit); root.mainloop()
             editor.activate_version_tab(0)
             assert editor.fields['sample'].get() == original and editor.occurrence_position == 0
-            assert editor.state.get() == '当前采用原音 · 已确认' and not editor.tree.get_children()
-            assert panel.listing.set(row['id'], 'status') == '已保留原音'
-            assert not any(value['id'] == row['id'] for value in app.pronunciation_preflight.pending())
+            assert not editor.tree.get_children()
+            assert editor.commit_current()
+            assert panel.listing.set(identity, 'status') == '已核准'
             editor.show_library()
             assert editor.library_window.state() == 'normal'
-            assert not editor.tree.get_children() and not hasattr(editor, 'record_tabs')
+            assert len(editor.tree.get_children()) == 1
             editor.library_window.withdraw()
             panel.search.set('')
-
-            editor.notebook.select(editor.manual_tab)
-            editor.manual_panel.query.set('不降'); editor.manual_panel.search_btn.invoke()
-            wait(root, lambda: editor.current_items and editor.current_items[0]['term'] == '不降', '定位失败')
+            search_term(root, editor, '不降')
             context = editor.fields['sample'].get()
             cut = context.index('能降')
             editor.sample_text.delete('1.0', f'1.0+{cut}c')
@@ -84,34 +82,34 @@ def main():
             assert editor.replacement_entry.winfo_rooty() >= editor.editor_canvas.winfo_rooty()
             assert editor.replacement_entry.winfo_rooty()+editor.replacement_entry.winfo_height() <= editor.editor_canvas.winfo_rooty()+editor.editor_canvas.winfo_height()
             editor.fields['replacement'].set('不祥')
-            assert editor.confirm_choice()
+            assert editor.commit_current(), editor.status.get()
             assert editor.fields['sample'].get().startswith('能降')
             editor.sample_text.tag_add('sel', '1.0', '1.0+2c')
-            editor.select_phrase_btn.invoke()
+            editor.use_selected_phrase(keyword_only=True)
+            assert editor.fields['term'].get() == '能降'
+            editor.activate_version_tab(1)
             editor.fields['replacement'].set('能祥')
             with patch('pronunciation_dialog.subprocess.Popen', return_value=Mock(poll=Mock(return_value=0), returncode=0)):
                 editor.candidate_btn.invoke()
                 wait(root, lambda: not editor.busy, '修正试听未结束')
             assert spoken[-1].startswith('能祥最好') and '不祥' in spoken[-1]
-            assert editor.confirm_choice()
+            assert editor.commit_current(), editor.status.get()
             rules = resolve_rules(editor.store.load(), '', book)
             prepared = prepare_reading_text(texts['001 第一章.txt'], '', True, rules, source='001 第一章.txt')
             assert '能祥' in prepared and '不祥' in prepared
             assert all((book/name).read_text() == text for name, text in texts.items())
             editor.restore_sample_btn.invoke()
             assert editor.fields['sample'].get() == editor.current_items[editor.occurrence_position]['context']
-            editor.remember_btn.invoke()
-            assert editor.scope.get() == editor.here_label and '不同读法' in editor.status.get()
-
-            # 同一短词两种读音只能局部处理，不能无提示扩为本书替换。
-            editor.manual_panel.query.set('重重'); editor.manual_panel.search_btn.invoke()
-            wait(root, lambda: editor.current_items and editor.current_items[0]['term'] == '重重', '重重定位失败')
-            editor.activate_version_tab(1); editor.fields['replacement'].set('虫虫'); editor.scope.set(editor.book_label)
-            before = editor.store.path.read_bytes()
-            assert not editor.confirm_choice() and '不同读法' in editor.status.get()
-            assert editor.store.path.read_bytes() == before
-            editor.scope.set(editor.here_label)
-            assert editor.confirm_choice()
+            # 共享范围按语境隔离，表示力度的另一处不应读成 chóng chóng。
+            search_term(root, editor, '重重')
+            editor.activate_version_tab(1)
+            editor.fields['replacement'].set('虫虫')
+            editor.scope.set(editor.book_label)
+            editor.scope_selected()
+            assert editor.commit_current(), editor.status.get()
+            prepared = prepare_reading_text(texts['001 第一章.txt'], '', True,
+                                            resolve_rules(editor.store.load(), '', book), source='001 第一章.txt')
+            assert '虫虫的考验' in prepared and '重重地摔下' in prepared, prepared
             editor.move_occurrence(1)
             assert editor.version.get() == 'original'
             editor.window.geometry('980x620'); root.update_idletasks()
@@ -125,12 +123,12 @@ def main():
             root.update()
             assert editor.library_window.state() == 'normal'
             assert not editor.delete_btn.instate(['disabled'])
-            assert '第 2 行' in editor.tree.set(target, 'scope')
+            assert editor.tree.set(target, 'scope') == '仅此处'
 
             class Delete(DeleteRuleDialog):
                 def body(self, master):
                     assert self.term == '不降' and self.replacement == '不祥'
-                    assert '第一章' in self.scope
+                    assert '第一章' in self.scope and '第 2 行' in self.scope
                     super().body(master)
                     self.after(60, self.accept if approve else self.cancel)
 
@@ -154,7 +152,7 @@ def main():
             wait(root, lambda: not app.pronunciation_preflight.running and not app._audio_check_running, '新书检查未结束')
             assert not app.pronunciation_preflight.pending()
             app.open_pronunciation_manager(); editor = app.pronunciation_dialog
-            editor.check_panel.view.set('全部位置')
+            editor.check_panel.view.set('全部候选')
             assert {item['term'] for item in editor.check_panel.locations} >= {'柏拉图', '发人深省'}
             assert all(editor.check_panel.states[item['review_id']] == '未核对' for item in editor.check_panel.locations)
             assert not errors, errors
@@ -163,7 +161,7 @@ def main():
             if hasattr(app, 'correction_update_executor'):
                 app.correction_update_executor.shutdown(wait=True)
             root.destroy()
-    print('PASS: 先听后改、按语境抽查、原文核对与词库分离、记录删除确认及恢复、删减试听的原位保存、同句两处纠音、歧义短词保护及小窗口。仅临时数据与模拟 TTS。')
+    print('PASS: 先听后改、按语境抽查、核准原音入库、记录删除确认及恢复、删减试听的原位保存、同句两处纠音、歧义短词保护及小窗口。仅临时数据与模拟 TTS。')
 
 
 if __name__ == '__main__':
