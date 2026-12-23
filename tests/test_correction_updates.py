@@ -185,6 +185,82 @@ class CorrectionUpdateTests(unittest.TestCase):
             store.record_change(book, audio, [], [rule()])
             self.assertFalse(store.record_change(book, audio, [rule()], []))
 
+    def test_refresh_uses_legacy_baseline_without_rewriting_unchanged_records(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book, audio, store = self.fixture(folder)
+            store.record_change(book, audio, [], [rule()])
+            with patch.object(store, '_save', side_effect=AssertionError('不应重写')):
+                self.assertEqual(len(store.refresh_targets(book, audio, [rule()])), 2)
+            qwen = CorrectionUpdateStore(store.path, 'Qwen')
+            other = qwen.record_change(book, audio, [], [rule('不降', '不将')])
+            self.assertEqual(store.refresh_targets(book, audio, lambda: []), {})
+            self.assertEqual(qwen.pending(book, audio), other)
+            self.assertEqual(store.refresh_targets(book, audio, Mock(side_effect=AssertionError)), {})
+
+    def test_refresh_preserves_changes_made_during_scan(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book, audio, store = self.fixture(folder)
+            store.record_change(book, audio, [], [rule()])
+            newer = [rule(replacement='秉住')]
+            def load():
+                store.record_change(book, audio, [rule()], newer)
+                return []
+            pending = store.refresh_targets(book, audio, load)
+            self.assertEqual(pending['001.txt']['current'], text_hash(self.prepared(book, '001.txt', newer)))
+
+    def test_last_render_wins_over_old_baseline_and_metadata_changes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book, audio, store = self.fixture(folder)
+            name = '001.txt'
+            corrected = self.prepared(book, name, [rule()])
+            store.generated(book, audio, name, corrected)
+            output = Path(build_output_path(str(audio), [name], 1))
+            output.chmod(0o600)
+            self.assertNotIn(name, store.record_change(book, audio, [], [rule()]))
+            store.record_change(book, audio, [rule()], [])
+            self.assertIn(name, store.refresh_targets(book, audio, []))
+            self.assertNotIn(name, store.refresh_targets(book, audio, [rule()]))
+            store.record_change(book, audio, [rule()], [])
+            output.write_bytes(b'changed outside')
+            self.assertIn(name, store.refresh_targets(book, audio, [rule()]))
+
+    def test_first_render_checks_edits_saved_before_audio_existed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book, audio, store = self.fixture(folder)
+            name = '001.txt'
+            raw = (book/name).read_text()
+            output = Path(build_output_path(str(audio), [name], 1))
+            output.unlink()
+            newer = [rule(replacement='屏\u2060住')]
+            self.assertNotIn(name, store.record_change(book, audio, [], newer))
+            output.write_bytes(b'completed')
+            dictionary = Mock()
+            dictionary.load.return_value = newer
+            store.generated(book, audio, name, raw, raw=raw, rendered_rules=[], dictionary=dictionary)
+            pending = store.pending(book, audio)[name]
+            self.assertEqual(pending['baseline'], text_hash(raw))
+            self.assertEqual(pending['changes'][0]['after'], '屏\u2060住')
+            self.assertNotIn(name, store.record_change(book, audio, newer, []))
+
+    def test_archive_recalculates_net_changes_when_edit_reverted_mid_render(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book, audio, store = self.fixture(folder)
+            name = '001.txt'
+            raw = (book/name).read_text()
+            store.generated(book, audio, name, raw)
+            store.record_change(book, audio, [], [rule()])
+            self.assertFalse(store.record_change(book, audio, [rule()], []))
+            archive = audio/'纠音备份'/'001.mp3'
+            archive.parent.mkdir()
+            archive.write_bytes(b'corrected')
+            dictionary = Mock()
+            dictionary.load.return_value = []
+            store.generated(book, audio, name, self.prepared(book, name, [rule()]), archive=archive,
+                            raw=raw, rendered_rules=[rule()], dictionary=dictionary)
+            changes = store.refresh_targets(book, audio, [])[name]['changes']
+            self.assertEqual([(c['before'], c['after']) for c in changes], [('丙住', '屏住')])
+            self.assertNotIn(name, store.refresh_targets(book, audio, [rule()]))
+
     def test_only_successful_matching_chapter_is_removed(self):
         with tempfile.TemporaryDirectory() as folder:
             book, audio, store = self.fixture(folder)

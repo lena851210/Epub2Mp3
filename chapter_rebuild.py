@@ -1,17 +1,19 @@
 """单章 MP3 重做计划与安全发布；旧文件在新音频成功前保持不变。"""
 import os
 import re
+import tempfile
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
-from itertools import count
 from pathlib import Path
 import tkinter as tk
 from tkinter import simpledialog, ttk
 
-from audio_processor import build_output_path, find_existing_outputs_for_txt, get_original_chapter_number
-from pronunciation_store import validate_synthesis_rules
+from audio_processor import build_output_path, find_existing_outputs_for_txt, get_original_chapter_number, prepare_reading_text
+from pronunciation_guide import MARK
+from pronunciation_store import rule_matches, text_hash, validate_synthesis_rules
 from ui_dialogs import ask_existing_audio
 
 
@@ -44,6 +46,7 @@ class ChapterEntry:
     old_fingerprint: tuple | None
     matches: int
     pending_update: bool = False
+    unverified: bool = False
 
 
 @dataclass(frozen=True)
@@ -90,18 +93,25 @@ def read_chapter_source(source):
         raise ValueError('无法读取原文 TXT') from error
 
 
+def decode_chapter_source(data):
+    # 和首次读取、定位纠音的文本模式一致。文件变化校验仍按原始字节进行。
+    return data.decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
+
+
 def build_rebuild_plan(directory, out_dir, locations, rules, settings, from_changes=False, *,
                        qwen_options=None, replace_original=False):
     validate_synthesis_rules(rules)
     directory, out_dir = Path(directory).resolve(), Path(out_dir).resolve()
     counts, details, blocked = {}, {}, {}
-    pending_updates = set()
+    pending_updates, unverified = set(), set()
     for item in locations:
         filename = item['source']
         counts[filename] = counts.get(filename, 0) + 1
         details.setdefault(filename, []).extend(item.get('changes', []))
         if item.get('pending_update'):
             pending_updates.add(filename)
+        if item.get('unverified'):
+            unverified.add(filename)
         if item.get('blocked'):
             blocked[filename] = item['blocked']
     entries, outputs = [], set()
@@ -122,7 +132,8 @@ def build_rebuild_plan(directory, out_dir, locations, rules, settings, from_chan
         if output in outputs:
             raise ValueError('不同章节对应同一个音频文件名，请先整理章节名称')
         outputs.add(output)
-        entries.append(ChapterEntry(filename, source_hash, output, old_fingerprint, count, filename in pending_updates))
+        entries.append(ChapterEntry(filename, source_hash, output, old_fingerprint, count,
+                                    filename in pending_updates, filename in unverified))
     if not entries and not blocked:
         raise ValueError('当前词条在本书没有启用的匹配位置')
     return RebuildPlan(directory, out_dir, tuple(entries), deepcopy(rules), tuple(settings),
@@ -137,12 +148,11 @@ def read_planned_chapter(plan, entry):
     validate_single_chapter_output(plan.out_dir, entry.filename)
     if fingerprint(entry.output) != entry.old_fingerprint:
         raise ValueError('原音频已变化，请重新确认重做计划')
-    return data.decode('utf-8-sig')
+    return decode_chapter_source(data)
 
 
 def chapter_correction_details(plan, entry, raw):
     from correction_updates import changed_positions
-    from pronunciation_store import text_hash
 
     digest = text_hash(raw)
     changes = [change for change in plan.details.get(entry.filename, []) if change['raw_hash'] == digest]
@@ -151,44 +161,83 @@ def chapter_correction_details(plan, entry, raw):
     return '当前生效的纠音', changed_positions(raw, [], plan.rules, entry.filename)
 
 
-def correction_report(plan, entry, raw):
+def _reading_label(value):
+    return value.replace(MARK, '｜') + '（分词引导）' if MARK in value else value
+
+
+def change_description(change):
+    return f"{_reading_label(change['before'])} → {_reading_label(change['after'])}"
+
+
+def correction_report(plan, entry, raw, audio_name=None):
     from correction_updates import changed_positions
 
     heading, changes = chapter_correction_details(plan, entry, raw)
-    lines = [f'章节：{entry.filename}', f"更新时间：{datetime.now():%Y-%m-%d %H:%M:%S}", '']
+    location = '主音频目录（覆盖原音频）' if plan.replace_original else '纠音备份（另存为纠音版）'
+    lines = [f'章节：{entry.filename}', f'对应音频：{audio_name or entry.output.name}',
+             f"生成时间：{datetime.now():%Y-%m-%d %H:%M:%S}", f'音频位置：{location}', '']
     effective = changes if heading == '当前生效的纠音' else changed_positions(raw, [], plan.rules, entry.filename)
+    # 数字转换等可能让真实替换无法映射回原文行号。按朗读正文补齐这些词，不猜位置。
+    normalized = prepare_reading_text(raw, '', False)
+    unlocated = Counter((normalized[a:b], rule['replacement']) for a, b, rule in
+                        rule_matches(normalized, plan.rules, entry.filename, text_hash(normalized))
+                        if rule['enabled'] and not rule.get('use_original') and rule['replacement'] != normalized[a:b])
+    unlocated -= Counter((item['term'], item['after']) for item in effective)
     pending = {(change['offset'], change['term'], change['after']): change
                for change in changes if heading == '本次纠音修改'}
-    lines.append(f'当前生效的纠音（{len(effective)} 处）')
+    count = len(effective) + sum(unlocated.values())
+    if count:
+        lines.append(f'当前生效的纠音（{count} 处）')
+    else:
+        lines.append('本章按原音朗读，没有使用纠音替换或分词引导。')
     for change in effective:
         key = (change['offset'], change['term'], change['after'])
         latest = pending.pop(key, None)
         note = ''
         if latest:
             note = ('（本次新增）' if latest['before'] == change['term']
-                    else f"（本次修改，原读法：{latest['before']}）")
-        lines.append(f"第 {change['line']} 行｜{change['before']} → {change['after']}{note}")
+                    else f"（本次修改，原读法：{_reading_label(latest['before'])}）")
+        lines.append(f"第 {change['line']} 行｜{change_description(change)}{note}")
+    for (term, value), occurrences in unlocated.items():
+        lines.append(f'原文行号不确定｜{term} → {_reading_label(value)}（{occurrences} 处）')
     if pending:
         lines.extend(('', f'本次其他改动（{len(pending)} 处）'))
         for change in pending.values():
-            lines.append(f"第 {change['line']} 行｜{change['before']} → {change['after']}")
+            start = change['offset']
+            overlaps = any(item['offset'] < start + len(change['term']) and
+                           start < item['offset'] + len(item['term']) for item in effective)
+            restored = change['after'] == change['term'] and not overlaps and not unlocated
+            note = '（恢复原音）' if restored else ''
+            lines.append(f"第 {change['line']} 行｜{change_description(change)}{note}")
     return '\n'.join(lines) + '\n'
 
 
-def backup_pair_paths(directory, output):
-    record_suffix = '_纠音记录.txt'
-    for number in count(1):
-        revision = '' if number == 1 else f'（{number}）'
-        # 为两份文件预留同样的文件名空间，长标题也能用相同前缀。
-        limit = 255 - len((revision + record_suffix).encode('utf-8'))
-        stem = output.stem.encode('utf-8')[:limit].decode('utf-8', errors='ignore') + revision
-        backup = directory / (stem + output.suffix)
-        record = directory / (stem + record_suffix)
-        if not os.path.lexists(backup) and not os.path.lexists(record):
-            return backup, record
+def backup_pair(plan, entry):
+    """上传时靠同名覆盖。只认正式 MP3 文件名，不能改章名或追加版本号。"""
+    directory = plan.backup_dir
+    if directory.is_symlink():
+        raise ValueError('纠音备份目录是链接，请改用普通目录。')
+    backup = directory / entry.output.name
+    record = directory / (entry.output.stem + '_纠音记录.txt')
+    audio_stamp, record_stamp = fingerprint(backup), fingerprint(record)
+    if audio_stamp is None and record_stamp is None:
+        return backup, record, None, None
+
+    # 只有本章生成的记录才允许覆盖。旧版 TXT 可能在 MP3 被移走后单独留下。
+    if record_stamp is not None:
+        try:
+            with record.open(encoding='utf-8-sig') as stream:
+                chapter, audio, date = (stream.readline(512).rstrip('\n') for _ in range(3))
+        except UnicodeError:
+            chapter = audio = date = ''
+        if chapter == f'章节：{entry.filename}' and (
+                (audio == f'对应音频：{backup.name}' and date.startswith('生成时间：'))
+                or audio.startswith('更新时间：')):
+            return backup, record, audio_stamp, record_stamp
+    raise ValueError(f'无法确认「纠音备份」中同名文件的来源，已保留原件。请检查 {backup.name} 和 {record.name}。')
 
 
-def publish_rebuilt_chapter(plan, entry, staged_path, stop_check=lambda: False):
+def publish_rebuilt_chapter(plan, entry, staged_path, stop_check=lambda: False, *, expected_pair=None):
     staged_path = Path(staged_path)
     if not staged_path.is_file() or staged_path.stat().st_size == 0:
         raise ValueError('新音频未完整生成，原音频已保留')
@@ -201,34 +250,53 @@ def publish_rebuilt_chapter(plan, entry, staged_path, stop_check=lambda: False):
         os.link(staged_path, entry.output)  # 独占创建，不能覆盖确认后新出现的文件。
         staged_path.unlink()
         return None
-    if plan.replace_original:
-        os.replace(staged_path, entry.output)
-        return None
-
-    report = correction_report(plan, entry, raw)
     plan.backup_dir.mkdir(parents=True, exist_ok=True)
+    pair = expected_pair or backup_pair(plan, entry)
+    backup, record, previous, previous_record = pair
+    # 两种方式共用一份最新记录。覆盖时只替换主音频，保留曾经另存的 MP3。
+    target = entry.output if plan.replace_original else backup
+    create_audio = not plan.replace_original and previous is None
     if plan.backup_dir.is_symlink():
         raise ValueError('纠音备份目录是链接，请改用普通目录。')
-    backup, record = backup_pair_paths(plan.backup_dir, entry.output)
-    record_created = False
-    audio_created = False
-    try:
-        with record.open('x', encoding='utf-8') as saved:
-            record_created = True
-            saved.write(report)
+    report = correction_report(plan, entry, raw, target.name)
+    with tempfile.TemporaryDirectory(prefix='.reading-report-', dir=plan.backup_dir) as folder:
+        draft = Path(folder) / 'report.txt'
+        draft.write_text(report, encoding='utf-8')
         read_planned_chapter(plan, entry)
         if stop_check():
             raise InterruptedError('已停止，原音频已保留')
-        os.link(staged_path, backup)
-        audio_created = True
-        staged_path.unlink()
-    except Exception:
-        if audio_created:
-            backup.unlink(missing_ok=True)
-        if record_created:
-            record.unlink(missing_ok=True)
-        raise
-    return backup
+        if backup_pair(plan, entry) != pair:
+            raise ValueError('纠音版音频或记录已变化，请重新确认后再生成。')
+        # 先写记录，最后发布 MP3。回退也可能失败，旧记录放在临时目录外。
+        old_report = Path(folder).with_suffix('.txt')
+        if previous_record is None:
+            os.link(draft, record)
+        else:
+            os.link(record, old_report)
+            try:
+                os.replace(draft, record)
+            except OSError:
+                old_report.unlink()
+                raise
+        try:
+            if create_audio:
+                os.link(staged_path, target)
+            else:
+                os.replace(staged_path, target)
+        except OSError:
+            if previous_record is None:
+                record.unlink()
+                raise
+            try:
+                os.replace(old_report, record)
+            except OSError as error:
+                raise OSError(f'音频保存失败，原记录无法自动恢复，已保留在 {old_report}') from error
+            raise
+        if previous_record is not None:
+            old_report.unlink()
+        if create_audio:
+            staged_path.unlink()
+    return None if plan.replace_original else backup
 
 
 class RebuildChaptersDialog(simpledialog.Dialog):
@@ -237,7 +305,8 @@ class RebuildChaptersDialog(simpledialog.Dialog):
         self.entries = {entry.filename: entry for entry in plan.entries}
         self.selected = set(self.entries)
         if plan.from_changes and (plan.blocked or any(entry.old_fingerprint or entry.pending_update for entry in plan.entries)):
-            self.selected = {entry.filename for entry in plan.entries if entry.old_fingerprint and entry.pending_update}
+            self.selected = {entry.filename for entry in plan.entries if entry.old_fingerprint and entry.pending_update
+                             and not entry.unverified}
         if focus_source is not None:
             self.selected.intersection_update({focus_source})
         self.location_result = None
@@ -273,6 +342,8 @@ class RebuildChaptersDialog(simpledialog.Dialog):
                 status = '首次生成'
             else:
                 status = '待更新' if entry.pending_update else '手动重录'
+            if entry.unverified:
+                status = '需核对音频'
             self.table.insert('', 'end', iid=entry.filename, image=image,
                               values=(Path(entry.filename).stem, entry.output.name, status))
         for name, reason in self.plan.blocked:
@@ -329,6 +400,8 @@ class RebuildChaptersDialog(simpledialog.Dialog):
         if name in self.entries:
             try:
                 entry = self.entries[name]
+                if entry.unverified:
+                    reason = '音频已变动或缺失，无法确认当前读法。请核对文件，需要重新生成时手动勾选。'
                 raw = read_planned_chapter(self.plan, entry)
                 heading, changes = chapter_correction_details(self.plan, entry, raw)
             except (OSError, ValueError) as error:
@@ -344,7 +417,7 @@ class RebuildChaptersDialog(simpledialog.Dialog):
         self.detail_panel.pack(fill='both', expand=True, before=self.engine_label)
         self.details_table.heading('change', text=heading)
         for index, change in enumerate(changes):
-            self.details_table.insert('', 'end', iid=str(index), values=(f"第 {change['line']} 行", f"{change['before']} → {change['after']}"))
+            self.details_table.insert('', 'end', iid=str(index), values=(f"第 {change['line']} 行", change_description(change)))
         self.details_table.selection_set('0')
         self.locate_btn.configure(state='normal')
 
@@ -395,17 +468,14 @@ class RebuildChaptersDialog(simpledialog.Dialog):
         existing = len(plan.entries) - len(missing)
         if existing:
             try:
-                overwrite = ask_existing_audio(self, existing, len(missing))
+                action = ask_existing_audio(self, existing, len(missing))
             finally:
                 self.grab_set()
-            if overwrite is None:
-                return False
-            if not overwrite:
-                if not missing:
-                    self.message.set('已选章节都有音频。请勾选首次生成的章节，或选择覆盖。')
-                    return False
+            if action == 'skip' and missing:
                 plan = plan.select(missing)
+            elif action in ('overwrite', 'archive'):
+                plan = replace(plan, replace_original=action == 'overwrite')
             else:
-                plan = replace(plan, replace_original=True)
+                return False
         self.result = plan
         return True

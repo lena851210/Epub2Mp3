@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 from typing import NamedTuple
 from uuid import uuid4
 
@@ -136,19 +137,25 @@ class QwenEngine:
         self.design_model = Path(design_model or LOCAL / 'model-1.7b-voice-design')
         self.voices = QWEN_VOICES if voices is None else voices
         self.reference = Path(reference or LOCAL.parent / QWEN_VOICES[QWEN_VOICE].filename)
-        self._batch = threading.local()
+        self._batch = SimpleNamespace()
+        self._timing = threading.local()
+        self._request_lock = threading.Lock()
 
     @contextmanager
     def batch(self):
-        """Keep one local worker for the conversion thread and release it on exit."""
+        """转换和试听共用一个本地模型，每次只交给它一段。"""
         with tempfile.TemporaryFile() as errors:
-            self._batch.errors = errors
-            self._batch.process = None
+            with self._request_lock:
+                if hasattr(self._batch, 'errors'):
+                    raise RuntimeError('已有本地转换正在进行。')
+                self._batch.errors = errors
+                self._batch.process = None
             try:
                 yield
             finally:
-                self._close_batch_worker()
-                del self._batch.errors
+                with self._request_lock:
+                    self._close_batch_worker()
+                    del self._batch.errors
 
     def _close_batch_worker(self):
         process = self._batch.process
@@ -163,7 +170,7 @@ class QwenEngine:
             process.stdin.close()
 
     def _run_batch_request(self, request, output_file, cancel_event):
-        self._batch.timing = {}
+        self._timing.value = {}
         with tempfile.TemporaryDirectory(prefix='qwen-speech-') as workdir:
             process = self._batch.process
             if process is None:
@@ -198,12 +205,12 @@ class QwenEngine:
             result = json.loads(response.read_text(encoding='utf-8'))
             if result['error']:
                 raise RuntimeError(result['error'])
-            self._batch.timing = result['timing']
+            self._timing.value = result['timing']
             if not Path(output_file).is_file() or not Path(output_file).stat().st_size:
                 raise RuntimeError('本地语音未生成音频')
 
     def batch_timing(self):
-        return getattr(self._batch, 'timing', {})
+        return getattr(self._timing, 'value', {})
 
     def reference_path(self, voice):
         if voice not in self.voices:
@@ -247,6 +254,16 @@ class QwenEngine:
         }, output_file, cancel_event)
 
     def _run_request(self, request, output_file, cancel_event):
+        # 等候试听时可随时取消，不能把正在生成章节的进程一起停掉。
+        while not self._request_lock.acquire(timeout=.05):
+            if cancel_event and cancel_event.is_set():
+                raise TTSRequestStopped('用户已停止')
+        try:
+            return self._run_exclusive(request, output_file, cancel_event)
+        finally:
+            self._request_lock.release()
+
+    def _run_exclusive(self, request, output_file, cancel_event):
         if cancel_event and cancel_event.is_set():
             raise TTSRequestStopped('用户已停止')
         if hasattr(self._batch, 'errors') and request.get('mode') != 'design':

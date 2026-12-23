@@ -4,11 +4,44 @@ from pathlib import Path
 
 from pronunciation_check import literal_findings
 from pronunciation_context import sentence_preview, make_occurrence
-from pronunciation_excerpt import excerpt_finding, source_span
+from pronunciation_excerpt import audition_excerpt, excerpt_finding, source_span
 from pronunciation_store import book_key, resolve_rules
 
 
 class AuditionExcerptTests(unittest.TestCase):
+    def test_default_excerpt_keeps_one_clause_either_side(self):
+        raw = '天色已晚，店里没客人，他在前厅当差，忙到日落，才回去。'
+        self.assertEqual(audition_excerpt(raw, raw.index('当差'), '当差'),
+                         '店里没客人，他在前厅当差，忙到日落，')
+        self.assertEqual(audition_excerpt(raw, 0, '天色'), '天色已晚，店里没客人，')
+        self.assertEqual(audition_excerpt(raw, raw.index('回去'), '回去'), '忙到日落，才回去。')
+        short = '他在前厅当差。'
+        self.assertEqual(audition_excerpt(short, short.index('当差'), '当差'), short)
+
+    def test_default_excerpt_limits_long_unbroken_text_without_clipping_target(self):
+        term = '这是一段跨过，标点的完整关键词' * 3
+        raw = '甲' * 70 + term + '乙' * 120
+        self.assertEqual(audition_excerpt(raw, 70, term), '甲' * 24 + term + '乙' * 24)
+
+    def test_auto_and_manual_trim_preserve_second_location(self):
+        raw = '他在楼上当差，天还没亮，店里开了门，她在楼下当差，忙到日落，才回去。'
+        item = literal_findings(raw, '当差', '001.txt')[1]
+        sample = audition_excerpt(item['context'], item['context_offset'], item['term'])
+        self.assertEqual(sample, '店里开了门，她在楼下当差，忙到日落，')
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, '001.txt')
+            path.write_text(raw)
+            pos = make_occurrence(folder, '001.txt', item['offset'], '当差')
+            rules = [dict(id='local', term='当差', replacement='当拆', book=book_key(folder),
+                          enabled=True, reading='', voice='', sample='', validation='测试', occurrence=pos)]
+            for excerpt in (sample, '她在楼下当差'):
+                finding = excerpt_finding(item, excerpt)
+                self.assertEqual(finding['offset'], raw.rindex('当差'))
+                original, corrected, _ = sentence_preview(excerpt, resolve_rules(rules, '', folder), folder, finding)
+                self.assertEqual(original, excerpt)
+                self.assertEqual(corrected, excerpt.replace('当差', '当拆'))
+            self.assertEqual(path.read_text(), raw)
+
     def test_trimmed_preview_keeps_both_local_corrections_and_raw_coordinates(self):
         with tempfile.TemporaryDirectory() as directory:
             book = Path(directory)

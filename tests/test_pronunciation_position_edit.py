@@ -270,6 +270,40 @@ class PositionEditTests(unittest.TestCase):
                 spoken = prepare_reading_text(self.text, 'voice', True, rules, source='001.txt')
                 self.assertEqual(spoken, self.text.replace('强留', '抢留') if all_books else self.text)
 
+    def test_audition_checks_selected_word_even_when_another_correction_would_play(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ed = self.editor(folder)
+            ed._source_panel = Mock()
+            ed.scope.set(ed.book_label)
+            ed.fields['replacement'].set('蔷留')
+            long = dict(ed.draft_rule(), term='要强留', replacement='要抢留', id='long')
+            ed.store.upsert(long)
+            ed.rules = ed.store.load()
+            before = ed.store.path.read_bytes()
+            with self.assertRaisesRegex(ValueError, '要强留'):
+                ed.preview_rules(verify_target=True)
+            ed.scope.set(ed.here_label)
+            ed.preview_rules(verify_target=True)
+            self.assertEqual(ed.compose_sentence()[1], '她要蔷留。')
+            self.assertEqual(ed.store.path.read_bytes(), before)
+
+    def test_switch_to_split_keeps_saved_custom_but_never_persists_a_draft(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ed = self.editor(folder)
+            ed._source_panel = Mock()
+            ed.version = Value('corrected')
+            ed.refresh.side_effect = lambda: setattr(ed, 'rules', ed.store.load())
+            ed.fields['replacement'].set('蔷留')
+            self.assertTrue(ed.save(preserve_location=True))
+            ed._custom_draft = '临时输入'
+            ed._split_choice = '强\u2060留'
+            ed.fields['replacement'].set(ed._split_choice)
+            self.assertTrue(ed.save(preserve_location=True), ed.status.get())
+            saved, = ed.store.load()
+            self.assertTrue(saved['edge_split'])
+            self.assertEqual(saved['alternative'], '蔷留')
+            self.assertNotIn('临时输入', ed.store.path.read_text())
+
     def test_promoting_local_over_book_and_global_is_one_confirmed_change(self):
         with tempfile.TemporaryDirectory() as folder:
             editor = self.editor(folder)

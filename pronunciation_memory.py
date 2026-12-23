@@ -4,18 +4,17 @@ import os
 import re
 import tempfile
 from datetime import date
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 
 from models import VOICE_MAPPING
 from pronunciation_readings import contextual_pinyin
 from pronunciation_boundaries import crosses_known_word
-from pronunciation_store import book_rules
-
-
-# 这些短词的读法依赖含义；不能从一次确认扩成跨书经验。
-CONTEXT_WORDS = frozenset({'一行', '重重', '单名', '长大', '大都', '还好', '还要',
-                           '好好', '不降', '能降', '而降', '好', '行', '重', '降'})
+from pronunciation_store import book_key, book_rules, text_hash
+from pronunciation_guide import split_readings
+from pronunciation_usage import CONTEXT_WORDS, USAGE_LABELS, USAGES, split_usage, usage_at
+from pronunciation_zhe import attire_usage, crosses_zhe_boundary
 
 
 def shared_phrase_error(term):
@@ -37,7 +36,68 @@ def review_settings(app):
             frozenset(getattr(app, '_qwen_voices', ())))
 
 
+def guide_usage(term):
+    if term in ('配给', '许配给'):
+        return '婚配'
+    if term in ('握着笔', '抱着手', '垂着眼', '揣着手', '眯着眼', '垂着手'):
+        return '助词用法'
+    return ''
+
+
+@lru_cache(maxsize=32)
+def _source_text(path, modified, size):
+    raw = path.read_text(encoding='utf-8-sig')
+    return raw, text_hash(raw)
+
+
+def learned_reading(rules, directory, term, usage, source, offset):
+    """只从本书独立核准的同用法替换学习。共享命中、原音和当前处都不投票。"""
+    if not usage:
+        return ''
+    book = book_key(directory)
+    votes = {}
+    for rule in rules:
+        pos = rule.get('occurrence')
+        if (not pos or rule['book'] != book or rule['term'] != term or not rule['enabled']
+                or rule.get('use_original') or rule.get('edge_guide')
+                or rule.get('engine', 'Edge') != 'Edge' or rule.get('review_engine', 'Edge') != 'Edge'):
+            continue
+        if not rule.get('engine') and not rule.get('review_engine') and voice_key(rule['voice']) not in VOICE_MAPPING.values():
+            continue
+        location = pos['source'], pos['raw_offset']
+        if location == (source, offset):
+            continue
+        # 用原章确认位置和用法，删短过的试听句不能作为共享依据。
+        path = Path(book) / pos['source']
+        try:
+            if path.name != pos['source'] or path.is_symlink():
+                continue
+            stat = path.stat()
+            raw, digest = _source_text(path, stat.st_mtime_ns, stat.st_size)
+        except (OSError, UnicodeError):
+            continue
+        if digest != pos['raw_hash'] or split_usage(term, raw, pos['raw_offset']) != usage:
+            continue
+        value = rule['replacement']
+        if rule.get('edge_split') and value in split_readings(term):
+            votes[location] = (value, '')
+        elif re.fullmatch(r'[\u3400-\u9fff]+', value) and rule.get('reading'):
+            votes[location] = (value, rule['reading'])
+    if len(votes) >= 2 and len(set(votes.values())) == 1:
+        value, reading = next(iter(votes.values()))
+        # 字面匹配的词只学习切分点，避免把同音替换也扩展到未知用法。
+        if not reading or term in USAGES:
+            return value
+    return ''
+
+
 def usage_key(item):
+    if item.get('category') == '词组建议' and (usage := guide_usage(item['term'])):
+        return usage
+    if item['term'] == '穿着':
+        return attire_usage(item['context'], item['context_offset'])
+    if item['term'] in USAGES and item['term'] not in CONTEXT_WORDS:
+        return USAGE_LABELS.get(usage_at(item['term'], item['context'], item['context_offset']), '')
     if item['term'] not in CONTEXT_WORDS:
         return ''
     return item['reason'].split('；', 1)[0] if item['suggested_reading'] else '需看原句'
@@ -45,6 +105,12 @@ def usage_key(item):
 
 def _sample_usage(term, sample, offset):
     from pronunciation_check import scan_text
+    if term == '穿着':
+        return attire_usage(sample, offset)
+    if term in USAGES and term not in CONTEXT_WORDS:
+        return USAGE_LABELS.get(usage_at(term, sample, offset))
+    if '着' in term and crosses_zhe_boundary(sample, offset, offset+len(term)):
+        return None
     if term not in CONTEXT_WORDS:
         return ''
     for item in scan_text(sample, include_characters=False):
@@ -83,7 +149,8 @@ def review_history(rules, engine, qwen_voices=(), *, directory):
             continue
         if crosses_known_word(sample, offset, offset + len(term)):
             continue
-        usage = _sample_usage(term, sample, offset)
+        # 有语境限制的推荐不能把物资「配给」、手帕等也当作曾纠正过的用法。
+        usage = guide_usage(term) if rule.get('edge_guide') else _sample_usage(term, sample, offset)
         if usage is None:
             continue
         location = (position.get('book', rule['book']), position['source'], position['raw_offset'])

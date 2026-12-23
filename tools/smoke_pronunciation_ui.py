@@ -44,6 +44,18 @@ def visible(editor, widget):
     assert widget.winfo_width() >= widget.winfo_reqwidth()
 
 
+def search_term(root, editor, term):
+    editor.notebook.select(editor.manual_tab)
+    root.update()
+    panel = editor.manual_panel
+    panel.chapter.set('全部章节')
+    panel.query.set(term)
+    panel.search_btn.invoke()
+    wait(root, lambda: panel.job is None and bool(editor.current_items)
+         and editor.fields['term'].get() == term, '查找未完成 ' + term)
+    root.update()
+
+
 def main():
     if sys.platform != 'darwin':
         raise SystemExit('此界面验证脚本只在 macOS 手动运行。')
@@ -78,6 +90,8 @@ def main():
              patch.object(AudiobookGenerator, '_create_root_window', return_value=(root, False)), \
              patch.object(AudiobookGenerator, '_start_async_audio_status_check'), \
              patch('main.EdgeTTSWrapper', return_value=edge), \
+             patch('chapter_rebuild.ask_existing_audio', return_value='archive'), \
+             patch('generation_manager.messagebox.askyesno', return_value=False), \
              patch('generation_manager.messagebox.showinfo'), \
              patch('generation_manager.messagebox.showerror', side_effect=lambda *a, **k: errors.append(a)):
             app = AudiobookGenerator()
@@ -96,24 +110,14 @@ def main():
             assert editor.notebook.select() == str(editor.check_tab)
             assert editor.library_window.state() == 'withdrawn'
             assert editor.check_panel.scanned
-            editor.notebook.select(editor.manual_tab)
-            editor.manual_panel.query.set('行为')
-            editor.manual_panel.search_btn.invoke()
-            wait(root, lambda: editor.current_items and editor.current_items[0]['term'] == '行为', '无法主动定位行为')
-            assert editor.fields['term'].get() == '行为'
+            search_term(root, editor, '行为')
             assert editor.target_caption.get() == '行为'
-            assert editor.current_group is None
-            editor.manual_panel.query.set('一行')
-            editor.manual_panel.search_btn.invoke()
-            wait(root, lambda: editor.current_items and editor.current_items[0]['term'] == '一行', '字面查找未完成')
-            assert editor.target_caption.get() == '一行'
-            assert '第 1 处，共 2 处' in editor.occurrence_counter.get()
-            editor.manual_panel.query.set('不降')
-            editor.manual_panel.search_btn.invoke()
-            wait(root, lambda: editor.current_items and editor.current_items[0]['term'] == '不降', '无法主动定位不降')
+            search_term(root, editor, '一行')
+            assert len(editor.current_items) == 2
+            search_term(root, editor, '不降')
             assert editor.version.get() == 'original'
-            assert editor.manual_panel.listing.set('0', 'status') == '原音'
-            assert editor.state.get() == '当前采用原音'
+            listing = editor.manual_panel.listing
+            assert listing.set('0', 'reading') == '原音' and listing.set('0', 'status') == '未审核'
             anchor = (editor.current_items[0]['source'], editor.current_items[0]['offset'])
             editor.activate_version_tab(1)
             editor.fields['replacement'].set('不祥')
@@ -125,112 +129,46 @@ def main():
                 wait(root, lambda: not editor.busy, '修正试听未结束')
                 assert '不降' in original and '不祥' in spoken[-1]
                 assert audition_settings[-1] == audition_settings[-2]
-            assert editor.confirm_choice()
+            assert not editor.store.load()
+            assert editor.commit_current(), editor.status.get()
             local_id = editor.current_id
             assert len(editor.current_items) == 2
             assert (editor.current_items[0]['source'], editor.current_items[0]['offset']) == anchor
-            assert editor.manual_panel.listing.set('0', 'status') == '纠音'
-            assert editor.manual_panel.listing.set('1', 'status') == '原音'
+            assert listing.set('0', 'reading') == '纠音' and listing.set('0', 'status') == '已核准'
+            assert listing.set('1', 'reading') == '原音' and listing.set('1', 'status') == '未审核'
             settled(editor)
-            assert editor.keep_original()
+            editor.activate_version_tab(0)
+            assert editor.commit_current()
             settled(editor)
             assert not editor.pending_chapters
-            assert editor.version.get() == 'original'
-            assert editor.manual_panel.listing.set('0', 'status') == '原音 · 已确认'
+            assert listing.set('0', 'reading') == '原音' and listing.set('0', 'status') == '已核准'
+            editor.activate_version_tab(1)
             assert editor.fields['replacement'].get() == '不祥'
-            assert editor.current_items[0]['offset'] == anchor[1]
-            editor.activate_version_tab(1)
-            assert editor.confirm_choice()
-            settled(editor)
             editor.move_occurrence(1)
-            second_offset = editor.current_items[editor.occurrence_position]['offset']
-            assert editor.manual_panel.listing.selection() == ('1',)
-            editor.activate_version_tab(1)
-            editor.fields['replacement'].set('未保存草稿')
+            assert listing.selection() == ('1',)
             before_cancel = editor.store.path.read_bytes()
-            with patch('pronunciation_dialog.ask_unsaved_changes', return_value=None):
-                editor.manual_panel.listing.selection_set('0')
-                editor.manual_panel.select()
-            assert editor.current_items[editor.occurrence_position]['offset'] == second_offset
-            assert editor.manual_panel.listing.selection() == ('1',)
-            assert editor.store.path.read_bytes() == before_cancel
+            editor.activate_version_tab(1)
+            editor.fields['replacement'].set('不降')  # 与关键词相同，不能保存
+            with patch('pronunciation_dialog.ask_unsaved_changes', return_value=None) as ask:
+                editor.move_occurrence(-1)
+                ask.assert_called_once()
+            assert listing.selection() == ('1',) and editor.occurrence_position == 1
             with patch('pronunciation_dialog.ask_unsaved_changes', return_value=False):
                 editor.move_occurrence(-1)
-            assert editor.fields['replacement'].get() == '不祥'
-            assert editor.manual_panel.listing.selection() == ('0',)
-            index = editor.fields['sample'].get().index('能降')
-            editor.sample_text.tag_add('sel', f'1.0+{index}c', f'1.0+{index+2}c')
-            editor.use_selected_phrase()
-            editor.fields['replacement'].set('能祥')
-            assert editor.confirm_choice()
-            wait(root, lambda: editor.current_items, '第二处纠音丢失')
-            settled(editor)
-            editor.sample_text.tag_remove('sel', '1.0', 'end')
-            editor.remember_btn.invoke()
-            assert editor.scope.get() == editor.here_label and not editor.dirty()
-            assert '不同读法' in editor.status.get()
-            # 选择稳定的完整句式后仍可明确扩展到本书。
-            editor.fields['term'].set('能降就好')
+            assert editor.store.path.read_bytes() == before_cancel
+            assert editor.fields['replacement'].get() == '不祥' and listing.selection() == ('0',)
+            search_term(root, editor, '能降就好')
+            editor.activate_version_tab(1)
             editor.fields['replacement'].set('能祥就好')
             editor.scope.set(editor.book_label)
-            assert editor.confirm_choice()
+            editor.scope_selected()
+            assert editor.commit_current(), editor.status.get()
             settled(editor)
             assert set(editor.pending_chapters) == {'001 第一章.txt', '002 第二章.txt'}
-            editor.scan_book()
-            wait(root, lambda: not editor.check_panel.running, '可选检查未结束')
-            assert not any(item['source'] == '001 第一章.txt' and item['term'] == '一行' for group in editor.check_panel.groups for item in group)
-            assert not any(item['term'] == '不降' for group in editor.check_panel.groups for item in group)
-            panel = editor.check_panel
-            panel.view.set('全部疑点')
-            heavy = next(item for item in panel.locations if item['term'] == '重重')
-            panel.listing.selection_set(heavy['review_id'])
-            panel.select()
-            assert editor.current_group == '重重'
-            assert not hasattr(editor, 'more_btn')
-            assert editor.state.get() == '当前采用原音 · 待核对'
-            sample = editor.fields['sample'].get()
-            editor.activate_version_tab(0)
-            settled(editor)
-            assert editor.fields['sample'].get() == sample
-            assert editor.notebook.select() == str(editor.check_tab)
-            assert panel.listing.selection() == (heavy['review_id'],)
-            assert panel.listing.set(heavy['review_id'], 'status') == '已保留原音'
-            editor.move_occurrence(-1)
-            assert editor.current_group == '一行'
-            assert panel.listing.selection() == (editor.current_items[editor.occurrence_position]['review_id'],)
-            assert editor.version.get() == 'original'
-            assert editor.state.get() == '当前采用原音 · 待核对'
-            editor.move_occurrence(1)
-            assert editor.current_group == '重重' and editor.state.get() == '当前采用原音 · 已确认'
-            saved_rules = editor.store.path.read_bytes()
-            panel.search.set('没有这个参考词组')
-            root.update_idletasks()
-            assert panel.empty_frame.winfo_ismapped()
-            assert panel.empty_message.get() == '没有匹配的词组'
-            panel.empty_clear_btn.invoke()
-            root.update_idletasks()
-            assert panel.listing.get_children() and not panel.empty_frame.winfo_ismapped()
-            original_confirmed = set(editor.confirmed)
-            editor.confirmed.update(item['review_id'] for group in panel.groups for item in group)
-            panel.refresh_review(sync_editor=False)
-            panel.view.set('未核对')
-            root.update_idletasks()
-            assert panel.empty_message.get() == '当前没有未核对项'
-            assert panel.empty_all_btn.winfo_ismapped()
-            panel.empty_all_btn.invoke()
-            root.update_idletasks()
-            assert panel.listing.get_children()
-            panel.view.set('未核对')
-            panel.empty_manual_btn.invoke()
-            assert editor.notebook.select() == str(editor.manual_tab)
-            assert editor.store.path.read_bytes() == saved_rules
-            editor.confirmed = original_confirmed
-            panel.refresh_review(sync_editor=False)
+            assert listing.set('1', 'status') == '遵循记录'
             editor.show_library()
             assert editor.library_window.state() == 'normal'
-            library_ids = editor.tree.get_children()
-            assert all(not rule.get('use_original') for rule in editor.rules if rule['id'] in library_ids)
-            assert editor.tree.set(local_id, 'replacement').startswith('不祥 · ')
+            assert '不祥' in editor.tree.set(local_id, 'replacement')
             editor.tree.selection_set(local_id)
             editor.select()
             wait(root, lambda: editor.current_items and editor.current_id == local_id, '词库条目未带入')
@@ -238,25 +176,12 @@ def main():
             tkfont.nametofont('TkDefaultFont').configure(size=17)
             editor.window.geometry('980x620')
             root.update_idletasks()
-            for button in (editor.previous_btn, editor.next_btn, editor.select_phrase_btn,
-                           editor.original_btn, editor.candidate_btn, editor.save_btn, editor.audio_update_btn):
+            for button in (editor.previous_btn, editor.next_btn, editor.original_btn,
+                           editor.candidate_btn, editor.audio_update_btn):
                 visible(editor, button)
-            assert not hasattr(editor, 'details_btn')
-            editor.editor_canvas.yview_moveto(1)
-            root.update_idletasks()
-            for button in (editor.previous_btn, editor.next_btn, editor.select_phrase_btn,
-                           editor.original_btn, editor.candidate_btn, editor.save_btn):
-                visible(editor, button)
-            editor.editor_canvas.yview_moveto(0)
-            assert editor.save_btn.winfo_rooty() > editor.original_btn.winfo_rooty()
             assert editor.original_btn.cget('text') == '试听原文'
             assert editor.candidate_btn.cget('text') == '试听纠音'
             tkfont.nametofont('TkDefaultFont').configure(size=13)
-            if '--inspect-editor' in sys.argv:
-                editor.window.geometry('1020x650')
-                print('INSPECT: 精简后的纠音窗口已打开，55 秒后继续回归。', flush=True)
-                root.after(55000, root.quit)
-                root.mainloop()
             class LocateFirst(RebuildChaptersDialog):
                 def body(self, master):
                     value = super().body(master)
@@ -290,7 +215,9 @@ def main():
             updates = CorrectionUpdateStore(base/'pronunciation_audio_updates.json')
             assert set(updates.pending(book, audio)) == {'002 第二章.txt'}
             assert any('能祥' in text and '不祥' in text for text in spoken)
-            assert (app.task_rebuild_plan.backup_dir/'001 第一章.mp3').read_bytes() == old['001 第一章.mp3']
+            assert (app.task_rebuild_plan.backup_dir/'001 第一章.mp3').read_bytes() != old['001 第一章.mp3']
+            assert (audio/'001 第一章.mp3').read_bytes() == old['001 第一章.mp3']
+            assert '当前生效的纠音（2 处）' in (app.task_rebuild_plan.backup_dir/'001 第一章_纠音记录.txt').read_text()
             assert (audio/'002 第二章.mp3').read_bytes() == old['002 第二章.mp3']
             assert (audio/'003 第三章.mp3').read_bytes() == old['003 第三章.mp3']
             assert dict(app.selection_states) == selection

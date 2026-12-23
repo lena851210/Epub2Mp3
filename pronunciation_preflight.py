@@ -5,16 +5,17 @@ import threading
 from pathlib import Path
 
 from pronunciation_memory import review_history, review_settings
+from pronunciation_keywords import KeywordStore
 from pronunciation_review_store import ReviewStore
 from pronunciation_scan_dialog import scan_book_groups, sample_review
 
 
 def pending_samples(samples):
-    return [row for row in samples if not row['done'] and not row['remembered']][:30]
+    return [row for row in samples if not row['done'] and not row['remembered']]
 
 
-def pending_auditions(groups, rules, directory, confirmed, history=None):
-    return pending_samples(sample_review(groups, rules, directory, confirmed, history).samples)
+def pending_auditions(groups, rules, directory, confirmed, history=None, *, keywords=None):
+    return pending_samples(sample_review(groups, rules, directory, confirmed, history, keywords=keywords).samples)
 
 
 class PronunciationPreflight:
@@ -56,7 +57,7 @@ class PronunciationPreflight:
         def worker():
             try:
                 history = review_history(store.load(), *settings, directory=directory)
-                groups = scan_book_groups(directory, cancel=cancel, texts=texts, history=history)
+                groups = scan_book_groups(directory, cancel=cancel, texts=texts, history=history, engine=settings[0])
                 self.events.put((revision, groups, ''))
             except Exception as error:
                 self.events.put((revision, [], str(error)))
@@ -102,8 +103,11 @@ class PronunciationPreflight:
             return []
         rules = self.app.pronunciation_store.load()
         confirmed = ReviewStore(self.app.pronunciation_store.path.with_name('pronunciation_reviews.json')).confirmed(self.directory)
-        history = review_history(rules, *review_settings(self.app), directory=self.directory)
-        return pending_auditions(self.groups, rules, self.directory, confirmed, history)
+        settings = review_settings(self.app)
+        history = review_history(rules, *settings, directory=self.directory)
+        positions = self.app.pronunciation_store.path.with_name('pronunciation_keywords.json')
+        keywords = KeywordStore(positions, self.directory, settings[0])
+        return pending_auditions(self.groups, rules, self.directory, confirmed, history, keywords=keywords)
 
     def update_button(self, count=None):
         if self.running:

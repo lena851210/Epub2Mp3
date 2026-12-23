@@ -153,13 +153,17 @@ def main():
                 root.update_idletasks()
                 assert not manual.query_hint.winfo_ismapped()
                 manual.query.set('')
-                manual.chapter.set('005 第五章.txt')
+                manual.set_chapters(('005 第五章.txt',))
                 manual.search_btn.invoke()
                 root.update()
                 assert editor.notebook.select() == str(editor.check_tab)
+                assert panel.view.get() == '建议样句' and not panel.chapter_filter
+                panel.show_candidates('005 第五章.txt')
+                root.update()
                 assert panel.view.get() == '全部候选'
                 assert panel.locations and {item['source'] for item in panel.locations} == {'005 第五章.txt'}
-                assert panel.status.get() == f'{len(panel.locations)} 处读音参考'
+                assert not panel.status.get() and not panel.footer.winfo_ismapped()
+                assert f'共 {len(panel.locations)} 处' in editor.occurrence_counter.get()
                 assert editor.current_items[editor.occurrence_position]['source'] == '005 第五章.txt'
                 assert panel.listing.heading('chapter', 'text') == '位置 ▾ 已选 1 章'
                 panel.view.set('建议样句')
@@ -210,7 +214,8 @@ def main():
                     panel.select()
                     assert editor.target_caption.get() == '重重'
                     assert editor.keep_original()
-                    assert editor.status.get() == '已核准，保留原音。'
+                    assert editor.dirty() and panel.listing.set(row, 'status') == '未审核'
+                    assert editor.discard_or_save()
                     wait(root, lambda: editor._review_future is None, '保存后的核准状态未刷新')
                     assert panel.listing.selection() == (row,)
                     assert panel.listing.get_children() == rows
@@ -278,6 +283,7 @@ def main():
             assert not app.edge_sliders[0].winfo_manager()
             assert not app.refresh_voice_btn.winfo_manager()
             root.geometry('720x560')
+            wait(root, lambda: not app._audio_check_running and not app.pronunciation_preflight.running, 'Qwen 状态未就绪')
             root.update()
             for widget in (app.qwen_picker, app.preview_btn, app.pronunciation_btn):
                 assert widget.winfo_rootx() >= root.winfo_rootx()
@@ -291,8 +297,10 @@ def main():
             assert app.qwen_sliders[-1].winfo_rootx() + app.qwen_sliders[-1].winfo_width() <= root.winfo_rootx() + root.winfo_width()
             app.engine_var.set('Edge（需联网）')
             app._engine_changed()
+            wait(root, lambda: not app._audio_check_running and not app.pronunciation_preflight.running, 'Edge 状态未就绪')
             root.update_idletasks()
-            assert geometry((*app.edge_sliders, app.voice_combo, app.preview_btn)) == qwen_geometry
+            edge_geometry = geometry((*app.edge_sliders, app.voice_combo, app.preview_btn))
+            assert edge_geometry == qwen_geometry, (edge_geometry, qwen_geometry)
             for width in (720, 960, 1100):
                 root.geometry(f'{width}x560')
                 root.update_idletasks()
@@ -393,8 +401,10 @@ def main():
                 app.chapter_audio_menu.invoke(0)
                 launch.assert_called_once_with(['open', '-R', str(book / '001 第一章.txt')], check=True)
             assert not app.correction_folder_btn.winfo_manager()
-            with patch.object(app.pronunciation_preflight, 'before_generation', return_value=True):
+            with patch.object(app.pronunciation_preflight, 'before_generation', return_value=True), \
+                 patch('generation_manager.ask_existing_audio') as first_output:
                 assert app.start_generation()
+                first_output.assert_not_called()
                 wait(root, lambda: not app.is_generating, '生成未完成', seconds=600 if chapter_source else 90)
             assert calls and all(call[1:] == app.current_qwen_options() for call in calls)
             if not chapter_source:
@@ -408,7 +418,7 @@ def main():
             if not chapter_source:
                 before = final_audio.read_bytes()
                 before_calls = len(calls)
-                for choice in (None, False, True):
+                for choice in (None, 'overwrite'):
                     with patch('generation_manager.ask_existing_audio', return_value=choice) as prompt, \
                          patch.object(app.pronunciation_preflight, 'before_generation', return_value=True):
                         assert bool(app.start_generation()) == (choice is not None)
@@ -418,7 +428,9 @@ def main():
                         assert len(calls) == before_calls and final_audio.read_bytes() == before
                     else:
                         assert len(calls) == before_calls + 1
-                        assert not (audio_dir / '纠音备份').exists()
+                        report = audio_dir / '纠音备份' / '001 第一章_纠音记录.txt'
+                        assert '音频位置：主音频目录' in report.read_text()
+                        assert not (report.parent / final_audio.name).exists()
 
             if real_engine and not chapter_source:
                 assert decoded_hash(final_audio) == decoded_hash(base / 'capture-1.mp3')
@@ -627,7 +639,7 @@ def main():
                 app._qwen_audio_vars[0].set(1.25)
                 saved_options = (saved_options[0], 1.25, *saved_options[2:])
                 with patch.object(app.pronunciation_preflight, 'before_generation', return_value=True), \
-                     patch('generation_manager.ask_existing_audio', return_value=True), \
+                     patch('generation_manager.ask_existing_audio', return_value='overwrite'), \
                      patch('generation_manager.messagebox.askokcancel', return_value=False) as mismatch:
                     assert app.start_generation()
                     wait(root, lambda: not app.is_generating, '手动调整后转换未完成')

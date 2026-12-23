@@ -392,7 +392,11 @@ class FileManagerMixin:
                     not is_generating and not is_importing_epub
                 )
             if hasattr(self, 'pronunciation_btn'):
-                self.pronunciation_btn.configure(state='disabled' if is_generating or is_importing_epub else 'normal')
+                self.pronunciation_btn.configure(state='disabled' if is_importing_epub else 'normal')
+            for name in ('txt_dir_entry', 'txt_dir_btn', 'merge_check', 'target_duration_spin'):
+                widget = getattr(self, name, None)
+                if widget is not None:
+                    widget.configure(state='disabled' if is_generating else 'normal')
 
         except Exception:
             pass
@@ -505,6 +509,9 @@ class FileManagerMixin:
 
     def _start_async_audio_status_check(self, directory: str, files, load_token: int):
         """启动后台线程，异步检查哪些 TXT 已有正式音频"""
+        updates = getattr(self, 'audio_update_store', None)
+        dictionary = getattr(self, 'pronunciation_store', None)
+
         def worker():
             try:
                 out_dir = ""
@@ -544,6 +551,9 @@ class FileManagerMixin:
                             self._apply_audio_check_result(f, st, sel, i, t, token)
                     )
 
+                if (updates and dictionary and out_dir and load_token == getattr(self, '_load_token', None)):
+                    # 加载书籍或切换引擎时复查一次，不在每次界面轮询时读取正文。
+                    updates.refresh_targets(directory, out_dir, dictionary.load)
                 self.root.after(
                     0,
                     lambda token=load_token: self._finish_async_audio_status_check(token)

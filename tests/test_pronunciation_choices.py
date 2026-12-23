@@ -48,6 +48,28 @@ class VersionChoiceTests(unittest.TestCase):
             states = location_states(items, store.load(), book)
             self.assertEqual([states[item['review_id']] for item in items], ['保留原文', '已设纠音'])
 
+    def test_reconfirming_shared_original_keeps_the_saved_alternative(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book, text, store, items = self.fixture(folder)
+            store.upsert(correction())
+            shared = original_choice_rule(book, items[0], store.load())
+            shared.pop('occurrence')
+            store.upsert(shared)
+            for item in items:
+                original = original_choice_rule(book, item, store.load())
+                self.assertEqual(original['alternative'], '丙住')
+            self.assertEqual(self.reading(book, text, store), text)
+
+    def test_other_positions_do_not_supply_alternatives_to_local_original(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book, text, store, items = self.fixture(folder)
+            store.upsert(original_choice_rule(book, items[0], []))
+            store.upsert(correction(use_original=True, replacement='屏住', alternative='丙住'))
+            first, second = [original_choice_rule(book, item, store.load()) for item in items]
+            self.assertEqual(first['alternative'], '')
+            self.assertEqual(second['alternative'], '丙住')
+            self.assertEqual(self.reading(book, text, store), text)
+
     def test_restoring_one_occurrence_keeps_shared_rule_and_other_occurrence(self):
         with tempfile.TemporaryDirectory() as folder:
             book, text, store, items = self.fixture(folder)

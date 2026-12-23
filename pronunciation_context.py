@@ -3,7 +3,7 @@ import re
 from pathlib import Path
 
 from audio_processor import prepare_reading_text
-from pronunciation_store import apply_rules, compile_rule_matcher, rule_matches, text_hash, validate_synthesis_rules
+from pronunciation_store import apply_matches, compile_rule_matcher, rule_matches, text_hash, validate_synthesis_rules
 from qwen_segments import qwen_chapter_excerpt
 
 
@@ -117,14 +117,20 @@ def sentence_preview(sample, rules, directory='', finding=None):
             position = rule.get('occurrence')
             if rule['enabled'] and position and (position['raw_hash'] != text_hash(raw) or position['prepared_hash'] != text_hash(normalized)):
                 raise ValueError('本句存在已失效的位置纠音，请重新定位或停用旧词条。')
-        matches = rule_matches(anchor, relevant, finding['source'], text_hash(normalized), base)
-        output = apply_rules(anchor, relevant, finding['source'], text_hash(normalized), base)
+        if any((rule.get('edge_guide') or rule.get('match_usage') or rule.get('edge_split'))
+               and not rule.get('occurrence') for rule in relevant):
+            # 删短试听片段不应改变词界，也不能丢失「把她配给」等左侧线索。
+            matches = [(a-base, b-base, rule)
+                       for a, b, rule in rule_matches(normalized, relevant, finding['source'], text_hash(normalized))
+                       if base <= a and b <= base + len(anchor)]
+        else:
+            matches = rule_matches(anchor, relevant, finding['source'], text_hash(normalized), base)
     else:
         relevant = [rule for rule in rules if not rule.get('occurrence')]
         validate_synthesis_rules(relevant)
         anchor = plain(sample)
         matches = rule_matches(anchor, relevant)
-        output = apply_rules(anchor, relevant)
+    output = apply_matches(anchor, matches)
     effects = [rule for _, _, rule in matches if rule['enabled'] and not rule.get('use_original')]
     if len(output) > 500:
         raise ValueError('整句超过 500 字，请缩短为完整词组的例句试听。')

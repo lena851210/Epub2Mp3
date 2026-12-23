@@ -1,39 +1,103 @@
 """桌面确认提示：按钮直接描述动作，不依赖系统的 Yes/No 翻译。"""
 import tkinter as tk
 from tkinter import simpledialog, ttk
+from typing import Literal
 
 
 class ExistingAudioDialog(simpledialog.Dialog):
     def __init__(self, parent, existing, missing):
         self.existing, self.missing = existing, missing
-        super().__init__(parent, title='已有音频')
+        super().__init__(parent, title='更新已有音频')
 
     def body(self, master):
-        summary = f'已选章节中有 {self.existing} 章已有 MP3。'
+        summary = f'已选章节中有 {self.existing} 章已有音频，如何保存新版？'
+        ttk.Label(master, text=summary, font=('TkDefaultFont', 14, 'bold'),
+                  padding=(16, 14, 16, 8)).pack(anchor='w')
+        details = ('「覆盖原音频」替换主目录中的原文件。\n'
+                   '「另存为纠音版」保留原文件，在「纠音备份」中保存同名 MP3。\n'
+                   '两种方式都会在「纠音备份」中更新每章的完整纠音记录。')
         if self.missing:
-            summary += f'另有 {self.missing} 章将首次生成。'
-        ttk.Label(master, text=summary, wraplength=430, padding=(16, 14, 16, 4)).pack(anchor='w')
-        ttk.Label(master, text='新音频生成成功后才会覆盖原文件。', padding=(16, 0, 16, 14)).pack(anchor='w')
+            details += f'\n\n另有 {self.missing} 章将首次生成，直接保存到音频目录。'
+        ttk.Label(master, text=details, padding=(16, 0, 16, 16)).pack(anchor='w')
 
     def buttonbox(self):
         buttons = ttk.Frame(self, padding=(16, 0, 16, 16))
         buttons.pack(fill='x')
-        ttk.Button(buttons, text='取消本次操作', command=self.cancel).pack(side='left')
-        ttk.Button(buttons, text='覆盖已有音频', command=lambda: self.choose(True)).pack(side='right')
-        skip = ttk.Button(buttons, text='跳过已有音频', command=lambda: self.choose(False), default=tk.ACTIVE)
-        skip.pack(side='right', padx=8)
-        self.initial_focus = skip
-        self.bind('<Return>', lambda _event: self.choose(False))
+        cancel = ttk.Button(buttons, text='取消', command=self.cancel)
+        cancel.pack(side='left', padx=(0, 16))
+        ttk.Button(buttons, text='另存为纠音版', command=lambda: self.choose('archive')).pack(side='right')
+        ttk.Button(buttons, text='覆盖原音频', command=lambda: self.choose('overwrite')).pack(side='right', padx=8)
+        self.initial_focus = cancel
+        if self.missing:
+            skip = ttk.Button(buttons, text='跳过已有音频', command=lambda: self.choose('skip'), default=tk.ACTIVE)
+            skip.pack(side='right')
+            self.initial_focus = skip
+            self.bind('<Return>', lambda _event: self.choose('skip'))
         self.bind('<Escape>', self.cancel)
 
-    def choose(self, overwrite):
-        self.result = overwrite
+    def choose(self, action):
+        self.result = action
         self.cancel()
 
 
-def ask_existing_audio(parent, existing, missing):
-    """True 覆盖，False 跳过，None 取消。"""
+def ask_existing_audio(parent, existing, missing) -> Literal['overwrite', 'archive', 'skip'] | None:
+    """整批共用一次选择，关闭窗口等同于取消。"""
     return ExistingAudioDialog(parent, existing, missing).result
+
+
+class MergeReadingDialog(simpledialog.Dialog):
+    """在后台检查整本书，检查完成前只允许取消。"""
+    def __init__(self, parent, future, cancelled):
+        self.future = future
+        self.cancelled = cancelled
+        self.preview = None
+        self.poll_job = None
+        super().__init__(parent, title='合并同类项')
+
+    def body(self, master):
+        master.columnconfigure(0, minsize=390)
+        master.rowconfigure(0, minsize=116)
+        self.summary = ttk.Label(master, text='正在核对全书读法和单独设置的例外…', wraplength=369)
+        self.summary.grid(row=0, column=0, sticky='w', padx=14, pady=(10, 4))
+
+    def buttonbox(self):
+        buttons = ttk.Frame(self, padding=(16, 4, 16, 14))
+        buttons.pack(fill='x')
+        self.confirm = ttk.Button(buttons, text='确认合并', state='disabled', command=self.ok)
+        self.confirm.pack(side='right')
+        self.initial_focus = ttk.Button(buttons, text='取消', command=self.cancel)
+        self.initial_focus.pack(side='right', padx=8)
+        self.bind('<Escape>', self.cancel)
+        self.poll_job = self.after(40, self.check_preview)
+
+    def check_preview(self):
+        self.poll_job = None
+        if not self.future.done():
+            self.poll_job = self.after(60, self.check_preview)
+            return
+        try:
+            plan = self.future.result()
+        except (OSError, ValueError) as error:
+            self.summary.configure(text=f'未合并。{error}')
+            return
+        if plan is None:
+            return
+        self.preview = plan
+        self.summary.configure(text=(
+            f"将「{plan.long['term']}」并入「{plan.short['term']}」？\n\n"
+            f"本书 {plan.chapters} 章共 {plan.count} 处将改用短词记录，合并后共 {plan.total} 处。\n"
+            "朗读文字和单独设置的例外不变。原记录可在「纠音记录」中重新启用。"))
+        self.confirm.configure(state='normal')
+
+    def cancel(self, event=None):
+        self.cancelled.set()
+        self.future.cancel()
+        if self.poll_job is not None:
+            self.after_cancel(self.poll_job)
+        super().cancel(event)
+
+    def apply(self):
+        self.result = self.preview
 
 
 class UnsavedChangesDialog(simpledialog.Dialog):
@@ -91,6 +155,47 @@ class ReplaceReadingDialog(simpledialog.Dialog):
 
 def ask_replace_reading(parent, description):
     return ReplaceReadingDialog(parent, description).result is True
+
+
+class ConfirmUsageDialog(simpledialog.Dialog):
+    def __init__(self, parent, term, scope, options):
+        self.term, self.scope, self.options = term, scope, options
+        self.choice = tk.StringVar(parent, value=next(iter(options)) if len(options) == 1 else '')
+        super().__init__(parent, title='确认用法')
+
+    def body(self, master):
+        body = ttk.Frame(master, padding=(16, 14))
+        body.pack(fill='x')
+        if len(self.options) == 1:
+            question = f'这里的「{self.term}」表示「{next(iter(self.options.values()))}」吗？'
+        else:
+            question = f'这里的「{self.term}」是哪种用法？'
+        ttk.Label(body, text=question, font=('TkDefaultFont', 14, 'bold')).pack(anchor='w')
+        if len(self.options) > 1:
+            for value, label in self.options.items():
+                ttk.Radiobutton(body, text=label, variable=self.choice, value=value,
+                                command=self.enable_join).pack(anchor='w', pady=(8, 0))
+        where = '本书' if self.scope != '所有书籍' else self.scope
+        ttk.Label(body, wraplength=360, text=(
+            f'此处将与{where}中相同用法的词组共享读法。其他未确定的位置保持不变。'
+            '离开词条时保存。')).pack(anchor='w', pady=(10, 0))
+
+    def buttonbox(self):
+        buttons = ttk.Frame(self, padding=(16, 0, 16, 16))
+        buttons.pack(fill='x')
+        self.join_button = ttk.Button(buttons, text='确认加入', command=self.ok, state='disabled')
+        self.join_button.pack(side='right')
+        self.initial_focus = ttk.Button(buttons, text='取消', command=self.cancel)
+        self.initial_focus.pack(side='right', padx=8)
+        self.enable_join()
+        self.bind('<Escape>', self.cancel)
+
+    def enable_join(self):
+        if self.choice.get() in self.options:
+            self.join_button.configure(state='normal')
+
+    def apply(self):
+        self.result = self.choice.get()
 
 
 class DiscardCorrectionDialog(simpledialog.Dialog):

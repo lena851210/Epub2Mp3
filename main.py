@@ -82,7 +82,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         self.duration_estimator = DurationEstimator(BASE_WORDS_PER_MINUTE)
 
         self.root, self.drag_and_drop_available = self._create_root_window()
-        self.root.title("EPUB to MP3 - V2.3.1")
+        self.root.title("EPUB to MP3 - V2.3.2")
         self.root.geometry("960x680")
         self.root.minsize(720, 560)
         self.stop_flag = False
@@ -495,14 +495,16 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
 
         ttk.Label(dir_row, text="TXT目录:").grid(row=0, column=0, padx=(0, 8), sticky="w")
         self.txt_dir = tk.StringVar(value=self.config_mgr.get("last_txt_dir", ""))
-        ttk.Entry(dir_row, textvariable=self.txt_dir).grid(row=0, column=1, sticky="ew", padx=(0, 8))
-        ttk.Button(
+        self.txt_dir_entry = ttk.Entry(dir_row, textvariable=self.txt_dir)
+        self.txt_dir_entry.grid(row=0, column=1, sticky="ew", padx=(0, 8))
+        self.txt_dir_btn = ttk.Button(
             dir_row,
             text="浏览...",
             command=self.select_input_dir,
             width=8,
             style="App.TButton",
-        ).grid(row=0, column=2, sticky="e")
+        )
+        self.txt_dir_btn.grid(row=0, column=2, sticky="e")
 
         # 初始化 Step 3 显示
         self.toggle_merge_options(initial=True)
@@ -1102,8 +1104,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
             messagebox.showerror("失败原因", msg)
 
     def open_pronunciation_manager(self):
-        if self.is_generating:
-            messagebox.showinfo("正在转换", "请等本轮转换完成后管理词库。")
+        if getattr(self, 'is_importing_epub', False):
             return
         existing = getattr(self, "pronunciation_dialog", None)
         if existing is not None and existing.window.winfo_exists():
@@ -1143,7 +1144,7 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         parent = editor.window if editor is not None else self.root
         try:
             rules = resolve_rules(self.pronunciation_store.load(), '', directory)
-            pending = self.audio_update_store.refresh_targets(directory, out_dir, rules)
+            pending = self.audio_update_store.refresh_targets(directory, out_dir, rules, discover=False)
             self.refresh_home_audio_updates()
             if editor is not None:
                 editor.pending_chapters = pending
@@ -1573,6 +1574,10 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
 
     def _close_app(self):
         """保存配置并关闭窗口；只在后台任务已退出后调用。"""
+        editor = getattr(self, 'pronunciation_dialog', None)
+        if editor is not None and editor.window.winfo_exists() and not editor.close():
+            editor.window.lift()
+            return
         if self.voice_design_dialog is not None and self.voice_design_dialog.window.winfo_exists():
             self.voice_design_dialog.close()
             self.root.after(100, self._close_app)
@@ -1585,19 +1590,15 @@ class AudiobookGenerator(FileManagerMixin, GenerationMixin):
         self.tts_cancel_event.set()
         self.pronunciation_preflight.clear()
 
-        if self.elapsed_timer_job is not None:
-            try:
-                self.root.after_cancel(self.elapsed_timer_job)
-            except Exception:
-                pass
-            self.elapsed_timer_job = None
-
-        if self.dir_watch_job is not None:
-            try:
-                self.root.after_cancel(self.dir_watch_job)
-            except Exception:
-                pass
-            self.dir_watch_job = None
+        # 销毁窗口前移除定时回调，避免重开窗口时调用已销毁的 Tk 控件。
+        for name in ('elapsed_timer_job', 'dir_watch_job', 'spinner_job', '_chapter_view_job'):
+            job = getattr(self, name, None)
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except tk.TclError:
+                    pass
+                setattr(self, name, None)
 
         self.save_voice_settings()
         self.config_mgr.set("last_txt_dir", self.txt_dir.get())
